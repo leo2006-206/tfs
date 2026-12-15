@@ -16,6 +16,7 @@
   - **Phase 4 (Final Verification):** **62 / 62 Rust tests + 10 / 10 Python tests (72 / 72 total) 100% GREEN**, zero compiler warnings across release CLI & Python extension, and re-verified Tier A benchmarks (`bench/bench_m3.py`, `bench/bench_m4.py`) with zero ratio or latency regressions.
 
 ## Post-v1 Roadmap TODOs
-1. Intra-chunk `seek_table` + per-chunk column `zone_maps` (min/max predicate pushdown).
-2. Crash-safe streaming append via copy-on-write EOF catalog updates (`prev_footer_offset`).
-3. Zero-copy Arrow / DuckDB helpers in `tfs-py`.
+1. **Streaming bounded-RAM packing (`writer.rs`):** Stream chunks and compressed blocks directly to the output file (with a configurable memory budget) instead of buffering all large chunks/blocks in RAM before Step 7, enabling multi-10 GB archives safely.
+2. Intra-chunk `seek_table` + per-chunk column `zone_maps` (min/max predicate pushdown).
+3. Crash-safe streaming append via copy-on-write EOF catalog updates (`prev_footer_offset`).
+4. Zero-copy Arrow / DuckDB helpers in `tfs-py`.

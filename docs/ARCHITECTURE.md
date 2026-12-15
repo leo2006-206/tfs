@@ -272,6 +272,7 @@ gemini/
 5. **Milestone 5 — Python Bindings (`tfs-py`):** `PyO3`/`maturin` module including custom Python codec registration and columnar handoff.
 6. **Milestone 6 — Full Evaluation (Tier A + Tier B):** Head-to-head compression ratio, throughput, and query-latency benchmarks + tuning.
 7. **Post-v1 TODOs:**
-   - **TODO A:** Intra-chunk seekable frame table (`frame_seek_table`) & column `zone_maps` for sub-chunk random access and predicate pushdown across any codec.
-   - **TODO B:** Crash-safe **streaming append** via copy-on-write EOF catalog updates.
-   - **TODO C:** Zero-copy Arrow/DuckDB export helpers in `tfs-py`.
+   - **TODO A — Streaming Bounded-RAM Packing (`writer.rs`):** Stream large chunks and compressed blocks directly to the output file under a configurable memory cap instead of buffering all chunks/blocks in RAM prior to writing (for safe multi-10 GB archives).
+   - **TODO B:** Intra-chunk seekable frame table (`frame_seek_table`) & column `zone_maps` for sub-chunk random access and predicate pushdown across any codec.
+   - **TODO C:** Crash-safe **streaming append** via copy-on-write EOF catalog updates (`prev_footer_offset`).
+   - **TODO D:** Zero-copy Arrow/DuckDB export helpers in `tfs-py`.

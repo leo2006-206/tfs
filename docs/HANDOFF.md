@@ -1,83 +1,84 @@
-# Session Handoff — `tfs` Audit Remediation (COMPLETE — 48/48 Resolved)
+# Session Handoff — `tfs` v1 (`tfs-g0.1` Installed, Audit & 5-Arm Eval Complete)
 
 **Workspace:** `/home/leowong/Project/text-files-saver/gemini` (git-initialized; do NOT touch sibling `../claude/`).
-**Current State:** Milestones 1–6 + **Phase 1 (`C1`–`C9`, `H13`–`H14`)** + **Phase 2 (`H1`–`H12`, `M7`, `M14`, Q3)** + **Phase 3 (`M1`–`M15`, `U1`–`U10`)** + **Phase 4 Final Verification** are all complete and verified.
-- **Issue Tracker (`docs/AUDIT_ISSUES.md`):** **48 / 48 fixed** (`9/9` Critical, `14/14` High, `15/15` Medium, `10/10` Low/UX & Docs).
-- **Test Suite:** **72 / 72 automated tests 100% GREEN** (`62` Rust + `10` Python) with zero compiler warnings across `tfs-core`, `tfs-cli`, and `tfs-py`.
-- **Benchmarks:** Tier A benchmarks (`bench/bench_m3.py`, `bench/bench_m4.py`) re-run and verified with zero compression-ratio or query-latency regressions.
-- **Next Work (Optional Post-v1 Roadmap — see `docs/STATUS.md`):**
-  1. Intra-chunk `seek_table` & column `zone_maps` for sub-chunk random access and predicate pushdown.
-  2. Crash-safe streaming append (`tfs append`) via `prev_footer_offset`.
-  3. Zero-copy Arrow / DuckDB integration in `tfs-py`.
+**Installed CLI Binary:** `~/.local/bin/tfs-g0.1` (release build from `gemini/target/release/tfs`, commit `7d1c13d`).
+**Neutral Exchange Directory:** `/home/leowong/Project/text-files-saver/shared/` (`claude-tfs/`, `datasets/`, `results/`).
 
 ---
 
-## 1. Quick Verification Commands (Run First in Next Session)
+## 1. Current State Summary
+
+- **Milestones 1–6:** Complete, benchmarked (Tier A + Tier B), and documented.
+- **Adversarial Security, Bug & UX Audit (`docs/AUDIT_ISSUES.md`):** **48 / 48 resolved** (`9/9` Critical, `14/14` High, `15/15` Medium, `10/10` Low/UX & Docs).
+- **Agent-UX Enhancements (`7d1c13d`, inspired by 5-arm blind eval):**
+  1. `tfs help --json` (auto-generated clap schema) + curated `tfs help <topic>` (`query`, `json`, `globs`, `transforms`, `exit-codes`).
+  2. Structured error codes (`E_EXISTS`, `E_CORRUPT`, `E_NOT_FOUND`, `E_CODEC`, `E_FORMAT`, `E_QUERY`, `E_PERMISSION`, `E_IO`, `E_INVALID_ARGS`) + actionable `Hint:` lines + JSON stderr error envelope under `--json`.
+  3. `--max-bytes` stderr continuation hints (keeping stdout pure UTF-8) + UTF-8-boundary-safe truncation in `cat_entry`.
+  4. Detailed `tfs verify` diagnostics (`VerifyIssue`: failing block/dict ID, archive byte offset range, CRC/SHA detail, and all affected member paths in text and `--json`).
+- **Test Suite:** **73 / 73 automated tests 100% GREEN** (`63` Rust + `10` Python) with **zero compiler warnings** across `tfs-core`, `tfs-cli`, and `tfs-py`.
+- **Tier A Benchmarks:** Re-verified (`bench/bench_m3.py`, `bench/bench_m4.py`) with zero compression-ratio or query-latency regressions (`bench/results/milestone3_tier_a.md`, `milestone4_tier_a.md`).
+- **5-Arm Blind Agent-as-User Sandbox Eval (`eval_sandbox/`, `gemini-4-neon-low`, 13 tasks):**
+  - Full report & audit exported to `../shared/results/20261215_072808_full_gemini-4-neon-low/` (`REPORT.md`, `AUDIT_NOTES.md`, per-arm `metrics.json`, `task_results.jsonl`, `thinking_log.md`, `transcript_full.jsonl`).
+  - Exact deterministic test datasets exported to `../shared/datasets/` (`MANIFEST.md`, `SHA256SUMS`, 16 files OK).
+  - Results snapshot:
+    - `gemini-tfs`: **13/13 native**, 0 retries, **lowest output tokens (7,195)**, **9.29x** single CSV / **11.76x** bundle.
+    - `claude-tfs` (pinned M0 `3ce4832`): **9 native / 3 workaround / 1 missing**, 0 undiscovered features, fewest turns (35), 4.62x / 6.68x.
+    - `duckdb` (v2.0.1): **13/13 native** via SQL+Parquet, highest tokens (179k in / 11.3k out, 54 turns), 6.47x / 5.71x.
+    - `zstd` (v1.5.5): **3 native / 10 workaround**, fastest wall time (167.2s), 4.04x / 5.71x.
+    - `ouch` (0.8.3): **3 native / 10 workaround**, slowest (287.2s), 4.05x / 5.73x (silent dir-collision footgun).
+
+---
+
+## 2. Quick Verification Commands
 
 ```bash
-# 1. Full Rust test suite (59/59 GREEN: 7 unit + 18 core audit + 4 container_ops + 3 query_ops + 6 transforms_roundtrip + 21 CLI audit)
+# Installed CLI smoke check
+tfs-g0.1 --version
+tfs-g0.1 help --json | head -n 20
+
+# Full Rust test suite (63/63 GREEN)
 cargo test --offline --manifest-path /home/leowong/Project/text-files-saver/gemini/Cargo.toml
 
-# 2. Rebuild/stage Python extension (`python/tfs.abi3.so`) & run Python suite (10/10 GREEN)
+# Rebuild/stage Python extension (`python/tfs.abi3.so`) & run Python suite (10/10 GREEN)
 bash /home/leowong/Project/text-files-saver/gemini/python/build_ext.sh
 PYTHONPATH=/home/leowong/Project/text-files-saver/gemini/python python3 -m unittest discover -s /home/leowong/Project/text-files-saver/gemini/python/tests -v
 
-# 3. Release CLI build (zero warnings)
+# Re-install updated binary after future edits
 cargo build --release --offline --manifest-path /home/leowong/Project/text-files-saver/gemini/Cargo.toml
+install -m 0755 /home/leowong/Project/text-files-saver/gemini/target/release/tfs ~/.local/bin/tfs-g0.1
 ```
 
 ---
 
-## 2. Recent Commit History & Locked-In Design Decisions
+## 3. Practical Usage Notes for `tfs-g0.1` Today
 
-- `13d3243` — Phase 1 security hardening (`C1`–`C9`, `H13`–`H14`) + 46 automated audit regression tests.
+- **Recommended scope:** Personal/research text & structured datasets up to **~1–3 GB raw per archive** (CSVs, JSONLs, logs, agent transcripts, experiment folders).
+- **Safe deletion workflow:** Always pass `--verify` before deleting originals (`tfs-g0.1 pack ./run_dir -o run_dir.tfs --verify && rm -rf ./run_dir`).
+- **Known v1 limits:**
+  - **RAM buffering during `pack`:** `writer.rs` buffers large chunks and compressed blocks in RAM before writing Step 7 — avoid packing >5–10 GB into a single archive until TODO #1 is implemented.
+  - **Not a POSIX backup tool:** Skips symlinks, empty dirs, hardlinks, xattrs, ACLs, and `uid`/`gid`; rejects non-UTF-8 paths.
+
+---
+
+## 4. Prioritized Post-v1 Roadmap TODOs
+
+1. **Streaming Bounded-RAM Packing (`crates/tfs-core/src/container/writer.rs`)** *(Highest priority)*
+   - Stream large-file chunks and compressed blocks directly to the sibling tempfile under a configurable memory budget (`--mem-budget` / bounded channel) instead of accumulating all `LargeChunkJob` / `FinishedLargeChunk` buffers in memory before Step 7.
+2. **Intra-Chunk `seek_table` & Column `zone_maps`**
+   - Populate the reserved `ChunkDesc::seek_table` and `ChunkDesc::zone_maps` fields for sub-chunk random access and predicate pushdown skipping across 4 MB chunks.
+3. **Multi-Archive `grep` / `ls` & Optional Crash-Safe Streaming Append (`prev_footer_offset`)**
+   - Support `tfs grep pat *.tfs` / `tfs ls *.tfs` first (simple, high-value); add copy-on-write EOF append later if rolling single-archive buckets are needed.
+4. **Zero-Copy Arrow / DuckDB Integration in `tfs-py` & Query Column Suggestions**
+   - Add PyCapsule Arrow export in `tfs-py` and "did you mean?" candidate column suggestions on `E_QUERY` unknown-column errors.
+
+---
+
+## 5. Recent Commit History (`gemini/`)
+
+- `13d3243` — Phase 1 security hardening (`C1`–`C9`, `H13`–`H14`).
 - `7ffa644` — Phase 2 (`H1`–`H12`, `M7`, `M14`, Q3 CSV numeric coercion).
 - `d3ec828` — Phase 3 Medium (`M1`–`M6`, `M8`–`M13`, `M15`).
-- `d1e5477` — UX Pass 1 (`U1`–`U6` + dynamic width-aligned tabular CLI output + clean `AlreadyExists` unpack overwrite error).
-
-### Locked-In User Decisions
-- **No external users yet:** Clean breaking CLI improvements are fine when they simplify UX.
-- **Q1 (`H13`):** `tfs unpack` refuses to overwrite existing files by default unless `--force` (`-f`) is passed. *(Done.)*
-- **Q2 (`U5`):** `tfs grep` follows standard `grep`/`rg` exit codes (`0` = match, `1` = no match, `2` = error) + `-A`, `-B`, `-c`, `-v` (multi-archive `tfs grep pat *.tfs` deferred). *(Done.)*
-- **Q3 (`H4`):** Numeric CSV cells coerce cleanly to `int`/`float` while preserving leading-zero strings (e.g. `"02138"`) as strings. *(Done.)*
-- **Uniform `-g, --glob` (`U2`):** Shared repeatable `-g, --glob <PATTERN>` flag across `ls`, `unpack`, `wc`, and `grep`. *(Done.)*
-- **Canonical transform names (`U4`):** Exact same names everywhere (`auto`, `raw`, `tabular`, `jsonl`, `log_template`, `front_code`) across CLI `--transform`, `tfs info`, `tfs-py`, and `README.md`. *(Done.)*
-- **Merged `ls`/`find` (`U6`):** `find` is merged into `ls` (supporting `-l`, `-g/--glob`, `--kind`, `--min/max-size`, `--min/max-lines`, `--json`) and kept as `visible_alias = "find"`. *(Done.)*
-- **Width-aligned CLI outputs:** Dynamic column widths with 2-space column padding, no raw `\t` alignment tabs, and no trailing spaces on the last column (`codecs`, `ls -l`, `wc`, `info`, `query --format table`). *(Done.)*
-
----
-
-## 3. Next Session Step 1: Confirm & Implement Remaining UX/Docs (`U7`–`U10`)
-
-Before editing code, briefly align with the user on which parts of `U7`–`U10` they want (no backwards-compatibility constraints apply):
-
-1. **`U7` (`tfs query` formatting & selection)** — `crates/tfs-cli/src/main.rs`
-   - *(UTF-8 char-width alignment and trailing-space trimming on `--format table` are already done in `d1e5477`.)*
-   - Remaining items to confirm:
-     - Sanitize embedded `\n`/`\r`/`\t` inside `--format table` cells so multiline CSV/JSONL values don't break table rows.
-     - `--select` handling for column names containing commas (currently `value_delimiter = ','`).
-     - Optional `--count` and/or `--sort <col>[:asc|desc]` flags.
-2. **`U8` (High-value CLI operations)** — `crates/tfs-cli/src/main.rs`, `crates/tfs-core/src/{container/writer.rs,ops/mod.rs}`
-   - Items to confirm:
-     - Stdin packing (`tfs pack - -o out.tfs [--name ...]`).
-     - Single-member unpack to chosen file path (`tfs unpack a.tfs:member -o path/to/file.txt`).
-     - Multi-archive `tfs verify *.tfs` and `tfs info *.tfs`.
-     - `-L` short flag on `tfs slice` (e.g. `tfs slice -L 10:20 file.tfs`).
-     - Consistent `--json` output shapes across commands.
-3. **`U9` (`tfs pack` multi-directory collisions & `.` prefix)** — `crates/tfs-core/src/container/writer.rs`
-   - Disambiguate colliding directory basenames (e.g. `tfs pack d1/sub d2/sub -o out.tfs`) and handle `.` cleanly when combined with other inputs.
-4. **`U10` (`docs/ARCHITECTURE.md` spec sync)** — `docs/ARCHITECTURE.md`
-   - Sync the binary format spec and CLI/Python docs with actual v1 implementation:
-     - 32-byte trailer layout & IEEE CRC32 (not `crc32c`).
-     - Actual CLI subcommands/flags (reflecting `U1`–`U9`) and `tfs-py` API.
-     - 64 KB small-file threshold (not 128 KB).
-
----
-
-## 4. Next Session Step 2: Phase 4 (Final Verification & Closure)
-
-Once `U7`–`U10` are finalized and checked off in `docs/AUDIT_ISSUES.md`:
-1. Rebuild release CLI (`cargo build --release --offline`) and Python extension (`bash python/build_ext.sh`) with **zero warnings**.
-2. Confirm **100% of Rust + Python tests pass** (plus any new tests added for `U7`–`U9`).
-3. Re-run Tier A benchmarks (`bench/bench_m3.py`, `bench/bench_m4.py`) to verify zero compression-ratio or latency regressions from the audit fixes.
-4. Update `docs/AUDIT_ISSUES.md` (all resolved/won't-fix items finalized) and `docs/STATUS.md`, then commit cleanly.
+- `d1e5477` — UX Pass 1 (`U1`–`U6` + width-aligned CLI tables).
+- `fe615ff` — UX Pass 2 (`U7`–`U10`) + Phase 4 final verification (48/48 resolved).
+- `238b36a` — Sandboxed agent-as-user CLI comparative evaluation harness (`eval_sandbox/`).
+- `7d1c13d` — Agent-UX enhancements (`help --json`, `E_*` error codes + hints, `--max-bytes` stderr hints, detailed `verify` diagnostics).

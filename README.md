@@ -243,6 +243,7 @@ tfs.pack("notes.txt", "notes.bz2.tfs", codec="py-bz2", level=9, verify=True)
 
 The `.tfs` v1 CBOR catalog already reserves fields (`seek_table`, `zone_maps`, `prev_footer_offset`) for clean, backwards-compatible extensions:
 
-1. **TODO 1 — Intra-Chunk `seek_table` & Column `zone_maps`:** Store line-offset checkpoints inside large chunks and per-chunk column `min`/`max` statistics in `ChunkDesc::zone_maps` so `tfs query --where` can skip entire 4 MB chunks without decompressing any blocks.
-2. **TODO 2 — Crash-Safe Streaming Append:** Support `tfs append` via copy-on-write EOF catalog updates chained through `Catalog::prev_footer_offset` so new files or log rotations append in O(new data) without rewriting existing blocks.
-3. **TODO 3 — Zero-Copy Arrow / DuckDB Integration in `tfs-py`:** Expose `to_arrow()` / PyCapsule Arrow Data Interface directly from decoded `tfs-core` columns so Polars, DuckDB, and PyArrow can scan `.tfs` archives without Python object materialization.
+1. **TODO 1 — Streaming Bounded-RAM Packing (`writer.rs`):** Stream large chunks and compressed blocks directly to disk during `tfs pack` (under a configurable memory budget) rather than buffering all chunks/blocks in RAM before the final write pass, enabling multi-10 GB archives safely.
+2. **TODO 2 — Intra-Chunk `seek_table` & Column `zone_maps`:** Store line-offset checkpoints inside large chunks and per-chunk column `min`/`max` statistics in `ChunkDesc::zone_maps` so `tfs query --where` can skip entire 4 MB chunks without decompressing any blocks.
+3. **TODO 3 — Crash-Safe Streaming Append:** Support `tfs append` via copy-on-write EOF catalog updates chained through `Catalog::prev_footer_offset` so new files or log rotations append in O(new data) without rewriting existing blocks.
+4. **TODO 4 — Zero-Copy Arrow / DuckDB Integration in `tfs-py`:** Expose `to_arrow()` / PyCapsule Arrow Data Interface directly from decoded `tfs-core` columns so Polars, DuckDB, and PyArrow can scan `.tfs` archives without Python object materialization.
