@@ -417,7 +417,7 @@ fn print_lines_bounded(
     if as_json {
         let out = serde_json::to_string_pretty(lines)?;
         write_bounded(out.as_bytes(), max_bytes)?;
-        println!();
+        write_newline()?;
         return Ok(());
     }
     let mut written = 0usize;
@@ -440,6 +440,14 @@ fn print_lines_bounded(
         stdout.write_all(formatted.as_bytes())?;
         written += formatted.len();
     }
+    stdout.flush()?;
+    Ok(())
+}
+
+fn write_newline() -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(b"\n")?;
+    stdout.flush()?;
     Ok(())
 }
 
@@ -449,6 +457,7 @@ fn write_bounded(bytes: &[u8], max_bytes: Option<usize>) -> Result<()> {
         Some(cap) if bytes.len() > cap => stdout.write_all(&bytes[..cap])?,
         _ => stdout.write_all(bytes)?,
     }
+    stdout.flush()?;
     Ok(())
 }
 
@@ -490,17 +499,20 @@ fn run() -> Result<()> {
                     serde_json::json!({"id": id, "supports_dict": dict})
                 })
                 .collect();
+            let mut stdout = io::stdout().lock();
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&list)?);
+                writeln!(stdout, "{}", serde_json::to_string_pretty(&list)?)?;
             } else {
                 for item in list {
-                    println!(
+                    writeln!(
+                        stdout,
                         "{}\tdict={}",
                         item["id"].as_str().unwrap_or(""),
                         item["supports_dict"]
-                    );
+                    )?;
                 }
             }
+            stdout.flush()?;
         }
 
         Commands::Pack {
@@ -548,26 +560,31 @@ fn run() -> Result<()> {
                     let sum = pack_paths(&[inp.clone()], &out_path, Arc::clone(&registry), &opts)?;
                     summaries.push(sum);
                 }
+                let mut stdout = io::stdout().lock();
                 if cli.json {
-                    println!("{}", serde_json::to_string_pretty(&summaries)?);
+                    writeln!(stdout, "{}", serde_json::to_string_pretty(&summaries)?)?;
                 } else {
                     for s in summaries {
-                        println!(
+                        writeln!(
+                            stdout,
                             "packed {} ({} -> {}, {:.2}x)",
                             s.output_path,
                             fmt_bytes(s.raw_bytes),
                             fmt_bytes(s.archive_bytes),
                             s.ratio
-                        );
+                        )?;
                     }
                 }
+                stdout.flush()?;
             } else {
                 let out_path = output.context("--output <file.tfs> is required unless --per-file is set")?;
                 let sum = pack_paths(&inputs, &out_path, registry, &opts)?;
+                let mut stdout = io::stdout().lock();
                 if cli.json {
-                    println!("{}", serde_json::to_string_pretty(&sum)?);
+                    writeln!(stdout, "{}", serde_json::to_string_pretty(&sum)?)?;
                 } else {
-                    println!(
+                    writeln!(
+                        stdout,
                         "packed {} entries (dedup: {}) into {} | {} -> {} ({:.2}x) | {} blocks, {} dicts",
                         sum.entries,
                         sum.dedup_entries,
@@ -577,8 +594,9 @@ fn run() -> Result<()> {
                         sum.ratio,
                         sum.blocks,
                         sum.dicts
-                    );
+                    )?;
                 }
+                stdout.flush()?;
             }
         }
 
@@ -591,85 +609,97 @@ fn run() -> Result<()> {
         } => {
             let arc = Archive::open(&archive, registry)?;
             let sum = unpack_archive_with_options(&arc, &output, &globs, !no_verify, force)?;
+            let mut stdout = io::stdout().lock();
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&sum)?);
+                writeln!(stdout, "{}", serde_json::to_string_pretty(&sum)?)?;
             } else {
-                println!(
+                writeln!(
+                    stdout,
                     "unpacked {} files ({}) to {}",
                     sum.files_extracted,
                     fmt_bytes(sum.bytes_extracted),
                     sum.dest_dir
-                );
+                )?;
             }
+            stdout.flush()?;
         }
 
         Commands::Verify { archive } => {
             let arc = Archive::open(&archive, registry)?;
             let rep = arc.verify()?;
+            let mut stdout = io::stdout().lock();
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&rep)?);
+                writeln!(stdout, "{}", serde_json::to_string_pretty(&rep)?)?;
             } else {
-                println!(
+                writeln!(
+                    stdout,
                     "OK: verified {} entries, {} blocks, {} dicts in {}",
                     rep.entries_checked,
                     rep.blocks_checked,
                     rep.dicts_checked,
                     archive.display()
-                );
+                )?;
             }
+            stdout.flush()?;
         }
 
         Commands::Info { archive } => {
             let arc = Archive::open(&archive, registry)?;
             let info = archive_info(&arc);
+            let mut stdout = io::stdout().lock();
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&info)?);
+                writeln!(stdout, "{}", serde_json::to_string_pretty(&info)?)?;
             } else {
-                println!("Archive:  {}", info.path);
-                println!(
+                writeln!(stdout, "Archive:  {}", info.path)?;
+                writeln!(
+                    stdout,
                     "Format:   v{} ({}) | default codec: {}",
                     info.format_version, info.creator, info.default_codec
-                );
-                println!(
+                )?;
+                writeln!(
+                    stdout,
                     "Size:     {} -> {} ({:.2}x)",
                     fmt_bytes(info.raw_bytes),
                     fmt_bytes(info.archive_bytes),
                     info.ratio
-                );
-                println!(
+                )?;
+                writeln!(
+                    stdout,
                     "Layout:   {} entries ({} dedup), {} blocks, {} dicts",
                     info.entries, info.dedup_entries, info.blocks, info.dicts
-                );
+                )?;
                 if !info.by_kind.is_empty() {
-                    println!("Kinds:");
+                    writeln!(stdout, "Kinds:")?;
                     for (k, ks) in &info.by_kind {
-                        println!("  {k:10} {:6} files  {}", ks.files, fmt_bytes(ks.raw_bytes));
+                        writeln!(stdout, "  {k:10} {:6} files  {}", ks.files, fmt_bytes(ks.raw_bytes))?;
                     }
                 }
                 if !info.by_transform.is_empty() {
-                    println!("Transforms:");
+                    writeln!(stdout, "Transforms:")?;
                     for (t, cnt) in &info.by_transform {
-                        println!("  {t:12} {:6} chunks", cnt);
+                        writeln!(stdout, "  {t:12} {:6} chunks", cnt)?;
                     }
                 }
                 if !info.by_codec.is_empty() {
-                    println!("Codecs:");
+                    writeln!(stdout, "Codecs:")?;
                     for (c, cs) in &info.by_codec {
                         let r = if cs.comp_bytes > 0 {
                             cs.raw_bytes as f64 / cs.comp_bytes as f64
                         } else {
                             0.0
                         };
-                        println!(
+                        writeln!(
+                            stdout,
                             "  {c:10} {:6} blocks  {} -> {} ({:.2}x)",
                             cs.blocks,
                             fmt_bytes(cs.raw_bytes),
                             fmt_bytes(cs.comp_bytes),
                             r
-                        );
+                        )?;
                     }
                 }
             }
+            stdout.flush()?;
         }
 
         Commands::Ls {
@@ -689,27 +719,32 @@ fn run() -> Result<()> {
             if cli.json {
                 let s = serde_json::to_string_pretty(&list)?;
                 write_bounded(s.as_bytes(), cli.max_bytes)?;
-                println!();
+                write_newline()?;
             } else if long {
+                let mut stdout = io::stdout().lock();
                 for e in list {
                     let lc = e
                         .line_count
                         .map(|n| format!("{n:>8}L"))
                         .unwrap_or_else(|| "       - ".to_string());
                     let dup = if e.dedup { " [dedup]" } else { "" };
-                    println!(
+                    writeln!(
+                        stdout,
                         "{:>10}  {}  {:8}  {}{}",
                         fmt_bytes(e.raw_size),
                         lc,
                         e.kind.as_str(),
                         e.path,
                         dup
-                    );
+                    )?;
                 }
+                stdout.flush()?;
             } else {
+                let mut stdout = io::stdout().lock();
                 for e in list {
-                    println!("{}", e.path);
+                    writeln!(stdout, "{}", e.path)?;
                 }
+                stdout.flush()?;
             }
         }
 
@@ -733,11 +768,13 @@ fn run() -> Result<()> {
             if cli.json {
                 let s = serde_json::to_string_pretty(&list)?;
                 write_bounded(s.as_bytes(), cli.max_bytes)?;
-                println!();
+                write_newline()?;
             } else {
+                let mut stdout = io::stdout().lock();
                 for e in list {
-                    println!("{}\t{}\t{}", e.path, e.raw_size, e.kind.as_str());
+                    writeln!(stdout, "{}\t{}\t{}", e.path, e.raw_size, e.kind.as_str())?;
                 }
+                stdout.flush()?;
             }
         }
 
@@ -806,8 +843,9 @@ fn run() -> Result<()> {
                 (0..arc.entries().len()).collect()
             };
             let stats = wc_entries(&arc, &indices, !fast)?;
+            let mut stdout = io::stdout().lock();
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&stats)?);
+                writeln!(stdout, "{}", serde_json::to_string_pretty(&stats)?)?;
             } else {
                 let mut tot_l = 0u64;
                 let mut tot_w = 0u64;
@@ -817,19 +855,20 @@ fn run() -> Result<()> {
                     tot_b += s.bytes;
                     if let Some(w) = s.words {
                         tot_w += w;
-                        println!("{:>8} {:>10} {:>10} {}", s.lines, w, s.bytes, s.path);
+                        writeln!(stdout, "{:>8} {:>10} {:>10} {}", s.lines, w, s.bytes, s.path)?;
                     } else {
-                        println!("{:>8} {:>10} {}", s.lines, s.bytes, s.path);
+                        writeln!(stdout, "{:>8} {:>10} {}", s.lines, s.bytes, s.path)?;
                     }
                 }
                 if stats.len() > 1 {
                     if !fast {
-                        println!("{:>8} {:>10} {:>10} total", tot_l, tot_w, tot_b);
+                        writeln!(stdout, "{:>8} {:>10} {:>10} total", tot_l, tot_w, tot_b)?;
                     } else {
-                        println!("{:>8} {:>10} total", tot_l, tot_b);
+                        writeln!(stdout, "{:>8} {:>10} total", tot_l, tot_b)?;
                     }
                 }
             }
+            stdout.flush()?;
         }
 
         Commands::Grep {
@@ -860,11 +899,13 @@ fn run() -> Result<()> {
             if cli.json {
                 let s = serde_json::to_string_pretty(&report)?;
                 write_bounded(s.as_bytes(), cli.max_bytes)?;
-                println!();
+                write_newline()?;
             } else if files_with_matches {
+                let mut stdout = io::stdout().lock();
                 for p in &report.matched_files {
-                    println!("{p}");
+                    writeln!(stdout, "{p}")?;
                 }
+                stdout.flush()?;
             } else {
                 let multi = arc.entries().len() > 1;
                 let mut written = 0usize;
@@ -898,6 +939,7 @@ fn run() -> Result<()> {
                     stdout.write_all(chunk.as_bytes())?;
                     written += chunk.len();
                 }
+                stdout.flush()?;
             }
         }
 
@@ -909,8 +951,9 @@ fn run() -> Result<()> {
             if cli.json {
                 let s = serde_json::to_string_pretty(&schema)?;
                 write_bounded(s.as_bytes(), cli.max_bytes)?;
-                println!();
+                write_newline()?;
             } else {
+                let mut stdout = io::stdout().lock();
                 match schema {
                     EntrySchema::Tabular {
                         path,
@@ -920,16 +963,17 @@ fn run() -> Result<()> {
                         transform,
                         from_metadata_only,
                     } => {
-                        println!("Path:      {path}");
-                        println!(
+                        writeln!(stdout, "Path:      {path}")?;
+                        writeln!(
+                            stdout,
                             "Format:    tabular (delimiter='{delimiter}', transform={transform}, metadata_only={from_metadata_only})"
-                        );
+                        )?;
                         if let Some(rc) = row_count {
-                            println!("Rows:      {rc}");
+                            writeln!(stdout, "Rows:      {rc}")?;
                         }
-                        println!("Columns ({}):", columns.len());
+                        writeln!(stdout, "Columns ({}):", columns.len())?;
                         for (i, c) in columns.iter().enumerate() {
-                            println!("  [{i}] {c}");
+                            writeln!(stdout, "  [{i}] {c}")?;
                         }
                     }
                     EntrySchema::Jsonl {
@@ -940,23 +984,25 @@ fn run() -> Result<()> {
                         transform,
                         from_metadata_only,
                     } => {
-                        println!("Path:      {path}");
-                        println!(
+                        writeln!(stdout, "Path:      {path}")?;
+                        writeln!(
+                            stdout,
                             "Format:    jsonl (transform={transform}, metadata_only={from_metadata_only})"
-                        );
+                        )?;
                         if let Some(lc) = line_count {
-                            println!("Lines:     {lc}");
+                            writeln!(stdout, "Lines:     {lc}")?;
                         }
-                        println!("Keys ({}): {}", keys.len(), keys.join(", "));
-                        println!("Schema shapes ({}):", schema_shapes.len());
+                        writeln!(stdout, "Keys ({}): {}", keys.len(), keys.join(", "))?;
+                        writeln!(stdout, "Schema shapes ({}):", schema_shapes.len())?;
                         for (i, shape) in schema_shapes.iter().take(12).enumerate() {
-                            println!("  [{}] {{{}}}", i + 1, shape.join(", "));
+                            writeln!(stdout, "  [{}] {{{}}}", i + 1, shape.join(", "))?;
                         }
                         if schema_shapes.len() > 12 {
-                            println!("  ... ({} more shapes)", schema_shapes.len() - 12);
+                            writeln!(stdout, "  ... ({} more shapes)", schema_shapes.len() - 12)?;
                         }
                     }
                 }
+                stdout.flush()?;
             }
         }
 
@@ -995,7 +1041,7 @@ fn run() -> Result<()> {
             if cli.json {
                 let s = serde_json::to_string_pretty(&res)?;
                 write_bounded(s.as_bytes(), cli.max_bytes)?;
-                println!();
+                write_newline()?;
             } else {
                 let mut out_buf = Vec::new();
                 match format {

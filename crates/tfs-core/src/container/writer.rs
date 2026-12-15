@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use crate::codec::{ByteCodec, CodecOptions, CodecRegistry};
 use crate::container::format::*;
 use crate::error::{Result, TfsError};
 use crate::sniff::{sniff_content, DetectedKind};
-use crate::transform::{apply_transform, tabular::parse_tabular_meta, TransformPolicy};
+use crate::transform::{apply_transform, tabular::extract_tabular_header, TransformPolicy};
 
 const INDEPENDENT_STREAM_MIN_BYTES: usize = 16 * 1024;
 
@@ -150,13 +150,104 @@ pub fn count_logical_lines(bytes: &[u8]) -> u64 {
     }
 }
 
-fn collect_inputs(inputs: &[PathBuf]) -> Result<Vec<InputItem>> {
+/// Best-effort canonicalization that also works when `path` does not exist yet
+/// by canonicalizing the nearest existing ancestor and re-appending remaining components.
+fn resolve_canonical_path(path: &Path) -> Option<PathBuf> {
+    if let Ok(c) = fs::canonicalize(path) {
+        return Some(c);
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    loop {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        } else {
+            return None;
+        }
+        cur = match cur.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        if let Ok(mut base) = fs::canonicalize(cur) {
+            for seg in tail.into_iter().rev() {
+                base.push(seg);
+            }
+            return Some(base);
+        }
+        if cur == Path::new(".") || cur == Path::new("/") {
+            return None;
+        }
+    }
+}
+
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn create_sibling_tempfile(output: &Path) -> Result<(PathBuf, File)> {
+    let parent = match output.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let stem = output
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("archive.tfs");
+    let pid = std::process::id();
+    for attempt in 0u32..64 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_name = format!(".{stem}.tfs.tmp.{pid}.{nanos}.{attempt}");
+        let tmp_path = parent.join(tmp_name);
+        match OpenOptions::new().write(true).create_new(true).open(&tmp_path) {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(TfsError::Io(e)),
+        }
+    }
+    Err(TfsError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to create unique temporary archive file",
+    )))
+}
+
+fn collect_inputs(inputs: &[PathBuf], output_canon: Option<&Path>) -> Result<Vec<InputItem>> {
     let multi = inputs.len() > 1;
     let mut items = Vec::new();
     let mut seen_paths = HashMap::<String, ()>::new();
 
     for input in inputs {
         let meta = fs::metadata(input)?;
+        let input_canon = fs::canonicalize(input).ok();
+        if let (Some(out_c), Some(in_c)) = (output_canon, input_canon.as_deref()) {
+            if out_c == in_c {
+                return Err(TfsError::InvalidFormat(format!(
+                    "output path '{}' cannot overwrite input '{}'",
+                    out_c.display(),
+                    input.display()
+                )));
+            }
+        }
         if meta.is_file() {
             let name = input
                 .file_name()
@@ -195,6 +286,12 @@ fn collect_inputs(inputs: &[PathBuf]) -> Result<Vec<InputItem>> {
                 let dent = dent.map_err(|e| TfsError::Io(std::io::Error::other(e.to_string())))?;
                 if !dent.file_type().is_file() {
                     continue;
+                }
+                // H8: Exclude the output archive if it resides inside an input directory.
+                if let Some(out_c) = output_canon {
+                    if fs::canonicalize(dent.path()).ok().as_deref() == Some(out_c) {
+                        continue;
+                    }
                 }
                 let rel = dent
                     .path()
@@ -325,7 +422,11 @@ fn process_large_chunk(
         .as_ref()
         .map(|(d, cols)| (*d, cols.as_slice()));
 
-    if opts.transform_policy != TransformPolicy::Raw && job.raw_data.len() >= 2048 {
+    let forced_transform =
+        !matches!(opts.transform_policy, TransformPolicy::Auto | TransformPolicy::Raw);
+    if opts.transform_policy != TransformPolicy::Raw
+        && (forced_transform || job.raw_data.len() >= 2048)
+    {
         if let Some(tr) = apply_transform(
             &job.raw_data,
             job.kind,
@@ -414,7 +515,14 @@ pub fn pack_paths(
     opts: &PackOptions,
 ) -> Result<PackSummary> {
     let codec = registry.get(&opts.codec_id)?;
-    let items = collect_inputs(inputs)?;
+    if output.is_dir() {
+        return Err(TfsError::InvalidFormat(format!(
+            "output path '{}' is a directory",
+            output.display()
+        )));
+    }
+    let output_canon = resolve_canonical_path(output);
+    let items = collect_inputs(inputs, output_canon.as_deref())?;
     let single_file_archive = items.len() == 1;
     let cache_limit = opts.small_file_threshold;
 
@@ -528,18 +636,10 @@ pub fn pack_paths(
                 0
             };
 
-            if chunk_num == 0 && end < data.len() && kind == DetectedKind::Tabular {
-                if let Ok(Some(tr0)) = apply_transform(
-                    &slice[..slice.len().min(64 * 1024)],
-                    DetectedKind::Tabular,
-                    opts.mode,
-                    TransformPolicy::Tabular,
-                    None,
-                ) {
-                    if let Ok(tm) = parse_tabular_meta(&tr0.meta_cbor) {
-                        multi_chunk_tab_hdr = Some((tm.delimiter, tm.col_names));
-                    }
-                }
+            let tabular_active = opts.transform_policy == TransformPolicy::Tabular
+                || (opts.transform_policy == TransformPolicy::Auto && kind == DetectedKind::Tabular);
+            if chunk_num == 0 && end < data.len() && tabular_active {
+                multi_chunk_tab_hdr = extract_tabular_header(slice);
             }
 
             large_jobs.push(LargeChunkJob {
@@ -718,12 +818,14 @@ pub fn pack_paths(
         .collect();
 
     // Step 7: Write Header -> Dicts -> Blocks -> Compressed CBOR Footer -> Trailer
+    // H8: Write via sibling tempfile, optionally verify, then atomically rename into place.
     if let Some(parent) = output.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
-    let file = File::create(output)?;
+    let (temp_path, file) = create_sibling_tempfile(output)?;
+    let mut temp_guard = TempFileGuard::new(temp_path.clone());
     let mut w = BufWriter::with_capacity(256 * 1024, file);
     let mut offset = 0u64;
 
@@ -895,9 +997,12 @@ pub fn pack_paths(
     drop(w);
 
     if opts.verify_after_write {
-        let arc = crate::container::Archive::open(output, Arc::clone(&registry))?;
+        let arc = crate::container::Archive::open(&temp_path, Arc::clone(&registry))?;
         arc.verify()?;
     }
+
+    fs::rename(&temp_path, output)?;
+    temp_guard.disarm();
 
     let ratio = if offset > 0 {
         total_raw_bytes as f64 / offset as f64

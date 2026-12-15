@@ -9,7 +9,7 @@ use crate::query::schema::{parse_csv_line_simple, sniff_raw_csv_header};
 use crate::sniff::DetectedKind;
 use crate::transform::col_enc::{decode_column, read_varint, DecodedColumn};
 use crate::transform::jsonl::parse_jsonl_meta;
-use crate::transform::tabular::parse_tabular_meta;
+use crate::transform::tabular::{parse_csv_rows, parse_tabular_meta, strip_comment_preamble};
 
 #[derive(Debug, Clone, Default)]
 pub struct QueryOptions {
@@ -66,6 +66,14 @@ pub fn query_entry(arc: &Archive, entry_idx: usize, opts: &QueryOptions) -> Resu
         }
     }
 
+    // H12: Dispatch on actual chunk transform before falling back to sniffed entry.kind.
+    if chunks.iter().any(|c| c.transform == TransformKind::Tabular) {
+        return query_tabular(arc, chunks, opts, filter.as_ref(), total_block_ids.len());
+    }
+    if chunks.iter().any(|c| c.transform == TransformKind::Jsonl) {
+        return query_jsonl(arc, chunks, opts, filter.as_ref(), total_block_ids.len());
+    }
+
     match entry.kind {
         DetectedKind::Tabular => query_tabular(arc, chunks, opts, filter.as_ref(), total_block_ids.len()),
         DetectedKind::Jsonl => query_jsonl(arc, chunks, opts, filter.as_ref(), total_block_ids.len()),
@@ -77,31 +85,126 @@ pub fn query_entry(arc: &Archive, entry_idx: usize, opts: &QueryOptions) -> Resu
     }
 }
 
-/// Convenience helper for Python bindings (`tfs-py`): returns a columnar `dict[col, list[value]]`.
+/// Convenience helper for Python bindings (`tfs-py`): returns ordered `(col_name, values)` pairs
+/// preserving requested column order and deduplicating repeated column names (`H6`).
+pub fn read_columns_ordered(
+    arc: &Archive,
+    entry_idx: usize,
+    opts: &QueryOptions,
+) -> Result<(Vec<(String, Vec<serde_json::Value>)>, QueryStats)> {
+    let dedup_opts = if opts.select.is_empty() {
+        opts.clone()
+    } else {
+        let mut seen = HashSet::new();
+        let mut select = Vec::with_capacity(opts.select.len());
+        for col in &opts.select {
+            if seen.insert(col.clone()) {
+                select.push(col.clone());
+            }
+        }
+        QueryOptions {
+            select,
+            where_expr: opts.where_expr.clone(),
+            limit: opts.limit,
+        }
+    };
+
+    let res = query_entry(arc, entry_idx, &dedup_opts)?;
+    let mut col_names: Vec<String> = Vec::new();
+    let mut col_vecs: Vec<Vec<serde_json::Value>> = Vec::new();
+    let mut col_pos: Vec<Option<usize>> = Vec::with_capacity(res.columns.len());
+    let mut seen_out: HashSet<&str> = HashSet::new();
+
+    for col in &res.columns {
+        if seen_out.insert(col.as_str()) {
+            col_pos.push(Some(col_vecs.len()));
+            col_names.push(col.clone());
+            col_vecs.push(Vec::with_capacity(res.rows.len()));
+        } else {
+            col_pos.push(None);
+        }
+    }
+
+    for row in res.rows {
+        for (slot, val) in col_pos.iter().zip(row.into_iter()) {
+            if let Some(idx) = slot {
+                col_vecs[*idx].push(val);
+            }
+        }
+    }
+
+    let ordered = col_names.into_iter().zip(col_vecs.into_iter()).collect();
+    Ok((ordered, res.stats))
+}
+
+/// Convenience helper returning a `BTreeMap<col, list[value]>` with deduplicated columns (`H6`).
 pub fn read_columns(
     arc: &Archive,
     entry_idx: usize,
     opts: &QueryOptions,
 ) -> Result<(BTreeMap<String, Vec<serde_json::Value>>, QueryStats)> {
-    let res = query_entry(arc, entry_idx, opts)?;
-    let mut map: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
-    for col in &res.columns {
-        map.insert(col.clone(), Vec::with_capacity(res.rows.len()));
+    let (ordered, stats) = read_columns_ordered(arc, entry_idx, opts)?;
+    let map = ordered.into_iter().collect();
+    Ok((map, stats))
+}
+
+/// Coerce an unquoted numeric CSV cell to a JSON integer/float while preserving leading-zero
+/// identifiers (e.g. `"02138"`, `"00123"`) and non-finite values as strings (Q3 / `H4`).
+fn try_parse_csv_number(s: &str) -> Option<serde_json::Number> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
     }
-    for row in res.rows {
-        for (col_name, val) in res.columns.iter().zip(row.into_iter()) {
-            if let Some(v) = map.get_mut(col_name) {
-                v.push(val);
+    let body = if bytes[0] == b'-' {
+        &bytes[1..]
+    } else {
+        bytes
+    };
+    if body.is_empty() || !body[0].is_ascii_digit() {
+        return None;
+    }
+    // Preserve leading-zero strings like "02138", "00123", "-01" while allowing "0", "0.5", "0e1"
+    if body[0] == b'0' && body.len() > 1 && body[1].is_ascii_digit() {
+        return None;
+    }
+    if body.iter().all(u8::is_ascii_digit) {
+        if let Ok(i) = s.parse::<i64>() {
+            return Some(serde_json::Number::from(i));
+        }
+        if let Ok(u) = s.parse::<u64>() {
+            return Some(serde_json::Number::from(u));
+        }
+        // Integer larger than u64::MAX: preserve exact digits as string
+        return None;
+    }
+    if body
+        .iter()
+        .all(|&b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'))
+    {
+        if let Ok(f) = s.parse::<f64>() {
+            if f.is_finite() {
+                return serde_json::Number::from_f64(f);
             }
         }
     }
-    Ok((map, res.stats))
+    None
 }
 
 fn csv_cell_to_json(raw: &str) -> serde_json::Value {
+    if raw.is_empty() {
+        return serde_json::Value::Null;
+    }
+    let is_quoted = raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"');
     match FieldVal::from_csv_cell(raw) {
         FieldVal::Null => serde_json::Value::Null,
-        FieldVal::Str(s) => serde_json::Value::String(s.to_string()),
+        FieldVal::Str(s) => {
+            if !is_quoted {
+                if let Some(num) = try_parse_csv_number(s) {
+                    return serde_json::Value::Number(num);
+                }
+            }
+            serde_json::Value::String(s.to_string())
+        }
         FieldVal::OwnedStr(s) => serde_json::Value::String(s),
         FieldVal::Bool(b) => serde_json::Value::Bool(b),
         FieldVal::Num(n) => serde_json::json!(n),
@@ -144,15 +247,20 @@ fn query_tabular(
                     "tabular chunk num_rows exceeds safety limit".into(),
                 ));
             }
-            let col_map: HashMap<&str, usize> = meta
-                .col_names
-                .iter()
-                .enumerate()
-                .map(|(i, n)| (n.as_str(), i))
-                .collect();
+            // H3: Populate raw_header_cache from Tabular chunks so any subsequent Raw chunk
+            // knows the CSV delimiter and column headers without eating its first data row.
+            if raw_header_cache.is_none() {
+                raw_header_cache = Some((meta.delimiter, meta.col_names.clone()));
+            }
+
+            // H10: Keep first occurrence for named lookups; index directly when unprojected.
+            let mut col_map: HashMap<&str, usize> = HashMap::with_capacity(meta.col_names.len());
+            for (i, n) in meta.col_names.iter().enumerate() {
+                col_map.entry(n.as_str()).or_insert(i);
+            }
 
             let select_cols: Vec<String> = if opts.select.is_empty() {
-                meta.col_names.clone()
+                out_cols.clone().unwrap_or_else(|| meta.col_names.clone())
             } else {
                 opts.select.clone()
             };
@@ -162,12 +270,19 @@ fn query_tabular(
 
             let mut select_indices: Vec<Option<usize>> = Vec::with_capacity(select_cols.len());
             let mut needed: BTreeSet<usize> = BTreeSet::new();
-            for name in &select_cols {
-                if let Some(&idx) = col_map.get(name.as_str()) {
+            if opts.select.is_empty() && select_cols == meta.col_names {
+                for idx in 0..meta.col_names.len() {
                     select_indices.push(Some(idx));
                     needed.insert(idx);
-                } else {
-                    select_indices.push(None);
+                }
+            } else {
+                for name in &select_cols {
+                    if let Some(&idx) = col_map.get(name.as_str()) {
+                        select_indices.push(Some(idx));
+                        needed.insert(idx);
+                    } else {
+                        select_indices.push(None);
+                    }
                 }
             }
             if let Some(expr) = filter {
@@ -248,7 +363,7 @@ fn query_tabular(
                 normal_idx += 1;
             }
         } else {
-            // Raw CSV fallback
+            // Raw CSV fallback (H3: RFC-4180 parser + header propagation from prior Tabular/Raw chunks)
             for s in &chunk.streams {
                 blocks_read_set.insert(s.block_id);
             }
@@ -262,38 +377,39 @@ fn query_tabular(
                 }
             };
 
-            let col_map: HashMap<&str, usize> = col_names
-                .iter()
-                .enumerate()
-                .map(|(i, n)| (n.as_str(), i))
-                .collect();
+            let mut col_map: HashMap<&str, usize> = HashMap::with_capacity(col_names.len());
+            for (i, n) in col_names.iter().enumerate() {
+                col_map.entry(n.as_str()).or_insert(i);
+            }
             let select_cols: Vec<String> = if opts.select.is_empty() {
-                col_names.clone()
+                out_cols.clone().unwrap_or_else(|| col_names.clone())
             } else {
                 opts.select.clone()
             };
             if out_cols.is_none() {
                 out_cols = Some(select_cols.clone());
             }
-            let select_indices: Vec<Option<usize>> = select_cols
-                .iter()
-                .map(|n| col_map.get(n.as_str()).copied())
-                .collect();
+            let select_indices: Vec<Option<usize>> =
+                if opts.select.is_empty() && select_cols == col_names {
+                    (0..col_names.len()).map(Some).collect()
+                } else {
+                    select_cols
+                        .iter()
+                        .map(|n| col_map.get(n.as_str()).copied())
+                        .collect()
+                };
+
+            let body = if chunk_idx == 0 {
+                strip_comment_preamble(&raw).1
+            } else {
+                raw.as_slice()
+            };
 
             let mut skipped_header = chunk_idx > 0;
-            for line in raw.split(|&b| b == b'\n') {
+            let mut process_fields = |fields: &[&[u8]]| -> bool {
                 if rows_out.len() >= limit {
-                    break;
+                    return true;
                 }
-                let line = line.strip_suffix(b"\r").unwrap_or(line);
-                if line.is_empty() || (!skipped_header && line.starts_with(b"#")) {
-                    continue;
-                }
-                if !skipped_header {
-                    skipped_header = true;
-                    continue;
-                }
-                let fields = parse_csv_line_simple(line, delim);
                 rows_scanned += 1;
                 let matches = match filter {
                     None => true,
@@ -318,6 +434,37 @@ fn query_tabular(
                     }
                     rows_out.push(row_vals);
                 }
+                rows_out.len() >= limit
+            };
+
+            if let Some(parsed_rows) = parse_csv_rows(body, delim) {
+                for row in parsed_rows {
+                    if row.raw_line.is_empty() {
+                        continue;
+                    }
+                    if !skipped_header {
+                        skipped_header = true;
+                        continue;
+                    }
+                    if process_fields(&row.fields) {
+                        break;
+                    }
+                }
+            } else {
+                for line in body.split(|&b| b == b'\n') {
+                    let line = line.strip_suffix(b"\r").unwrap_or(line);
+                    if line.is_empty() || (!skipped_header && line.starts_with(b"#")) {
+                        continue;
+                    }
+                    if !skipped_header {
+                        skipped_header = true;
+                        continue;
+                    }
+                    let fields = parse_csv_line_simple(line, delim);
+                    if process_fields(&fields) {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -336,24 +483,44 @@ fn query_tabular(
     })
 }
 
-/// Resolve a dotted path inside a `serde_json::Value` (supports keys containing dots like `"http.status"`!).
+/// Resolve a dotted path inside a `serde_json::Value` (checks exact dotted keys like `"http.status"`
+/// before descending into nested objects).
 fn resolve_json_path<'a>(val: &'a serde_json::Value, segs: &[String]) -> Option<&'a serde_json::Value> {
     if segs.is_empty() {
         return Some(val);
     }
     let obj = val.as_object()?;
-    if let Some(child) = obj.get(&segs[0]) {
-        if let Some(found) = resolve_json_path(child, &segs[1..]) {
-            return Some(found);
-        }
-    }
     if segs.len() > 1 {
         let joined = segs.join(".");
         if let Some(found) = obj.get(&joined) {
             return Some(found);
         }
     }
+    if let Some(child) = obj.get(&segs[0]) {
+        if let Some(found) = resolve_json_path(child, &segs[1..]) {
+            return Some(found);
+        }
+    }
     None
+}
+
+/// Resolve a field path against a JSONL chunk's top-level `key_map`, checking exact full key name
+/// before dot-splitting into nested sub-paths (`H9`).
+fn resolve_jsonl_top_key<'a>(
+    key_map: &HashMap<&str, usize>,
+    path: &'a [String],
+) -> Option<(usize, &'a [String])> {
+    if path.is_empty() {
+        return None;
+    }
+    if path.len() == 1 {
+        return key_map.get(path[0].as_str()).map(|&idx| (idx, &[][..]));
+    }
+    let full = path.join(".");
+    if let Some(&idx) = key_map.get(full.as_str()) {
+        return Some((idx, &[][..]));
+    }
+    key_map.get(path[0].as_str()).map(|&idx| (idx, &path[1..]))
 }
 
 /// Fast-path evaluation of a raw JSON value slice (avoids full JSON parser on simple primitives!).
@@ -449,14 +616,37 @@ fn query_jsonl(
 ) -> Result<QueryResult> {
     let limit = opts.limit.unwrap_or(usize::MAX);
     let mut rows_out: Vec<Vec<serde_json::Value>> = Vec::new();
-    let mut out_cols: Option<Vec<String>> = None;
     let mut rows_scanned = 0usize;
     let mut blocks_read_set: HashSet<u32> = HashSet::new();
     let mut any_pruned = false;
 
-    let mut filter_roots = BTreeSet::new();
+    // H2: Build a unified column schema across all Jsonl chunks upfront (zero extra block I/O)
+    // when select is empty, and never overwrite out_cols in later chunks.
+    let mut out_cols: Vec<String> = if opts.select.is_empty() {
+        let mut unified = Vec::new();
+        let mut seen = HashSet::new();
+        for c in chunks {
+            if c.transform == TransformKind::Jsonl {
+                if let Some(mb) = c.transform_meta.as_deref() {
+                    if let Ok(m) = parse_jsonl_meta(mb) {
+                        for k in m.key_names {
+                            if seen.insert(k.clone()) {
+                                unified.push(k);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        unified
+    } else {
+        opts.select.clone()
+    };
+    let mut out_cols_set: HashSet<String> = out_cols.iter().cloned().collect();
+
+    let mut filter_paths: Vec<Vec<String>> = Vec::new();
     if let Some(expr) = filter {
-        expr.referenced_roots(&mut filter_roots);
+        expr.referenced_paths(&mut filter_paths);
     }
 
     for chunk in chunks {
@@ -477,28 +667,33 @@ fn query_jsonl(
                 .map(|(i, k)| (k.as_str(), i))
                 .collect();
 
-            let select_cols: Vec<String> = if opts.select.is_empty() {
-                meta.key_names.clone()
-            } else {
-                opts.select.clone()
-            };
-            if out_cols.is_none() {
-                out_cols = Some(select_cols.clone());
-            }
-
-            let select_paths: Vec<Vec<String>> =
-                select_cols.iter().map(|s| split_field_path(s)).collect();
+            // H9: For each selected column, check exact top-level key_map entry BEFORE dot-splitting.
+            let select_specs: Vec<(Option<(usize, Vec<String>)>, Vec<String>)> = out_cols
+                .iter()
+                .map(|col_name| {
+                    let fb_path = if opts.select.is_empty() {
+                        vec![col_name.clone()]
+                    } else {
+                        split_field_path(col_name)
+                    };
+                    let top_spec = if let Some(&k_idx) = key_map.get(col_name.as_str()) {
+                        Some((k_idx, Vec::new()))
+                    } else {
+                        resolve_jsonl_top_key(&key_map, &fb_path)
+                            .map(|(k_idx, rest)| (k_idx, rest.to_vec()))
+                    };
+                    (top_spec, fb_path)
+                })
+                .collect();
 
             let mut needed_keys: BTreeSet<usize> = BTreeSet::new();
-            for sp in &select_paths {
-                if let Some(root) = sp.first() {
-                    if let Some(&k_idx) = key_map.get(root.as_str()) {
-                        needed_keys.insert(k_idx);
-                    }
+            for (top_spec, _) in &select_specs {
+                if let Some((k_idx, _)) = top_spec {
+                    needed_keys.insert(*k_idx);
                 }
             }
-            for r in &filter_roots {
-                if let Some(&k_idx) = key_map.get(r.as_str()) {
+            for fp in &filter_paths {
+                if let Some((k_idx, _)) = resolve_jsonl_top_key(&key_map, fp) {
                     needed_keys.insert(k_idx);
                 }
             }
@@ -578,9 +773,9 @@ fn query_jsonl(
                                 }),
                             };
                             if matches {
-                                let row_vals = select_paths
+                                let row_vals = select_specs
                                     .iter()
-                                    .map(|sp| {
+                                    .map(|(_, sp)| {
                                         resolve_json_path(&val, sp)
                                             .cloned()
                                             .unwrap_or(serde_json::Value::Null)
@@ -607,26 +802,25 @@ fn query_jsonl(
                 let matches = match filter {
                     None => true,
                     Some(expr) => expr.eval(&|path| {
-                        let root = path.first()?;
-                        let &k_idx = key_map.get(root.as_str())?;
+                        let (k_idx, rest) = resolve_jsonl_top_key(&key_map, path)?;
                         let cell_idx = *row_present.get(k_idx)?;
                         let cell_idx = cell_idx?;
                         let raw = decoded_keys.get(&k_idx)?.get_checked(cell_idx).ok()?;
-                        eval_raw_json_slice(raw, &path[1..])
+                        eval_raw_json_slice(raw, rest)
                     }),
                 };
 
                 if matches {
-                    let mut row_vals = Vec::with_capacity(select_paths.len());
-                    for sp in &select_paths {
-                        let v = match sp.first().and_then(|r| key_map.get(r.as_str())) {
-                            Some(&k_idx) => match row_present.get(k_idx).copied().flatten() {
+                    let mut row_vals = Vec::with_capacity(select_specs.len());
+                    for (top_spec, _) in &select_specs {
+                        let v = match top_spec {
+                            Some((k_idx, rest)) => match row_present.get(*k_idx).copied().flatten() {
                                 Some(cell_idx) => {
-                                    let col = decoded_keys.get(&k_idx).ok_or_else(|| {
+                                    let col = decoded_keys.get(k_idx).ok_or_else(|| {
                                         TfsError::InvalidFormat(format!("missing decoded key {k_idx}"))
                                     })?;
                                     let raw = col.get_checked(cell_idx)?;
-                                    extract_json_val(raw, &sp[1..])
+                                    extract_json_val(raw, rest)
                                 }
                                 None => serde_json::Value::Null,
                             },
@@ -643,16 +837,15 @@ fn query_jsonl(
                 }
             }
         } else {
-            // Raw JSONL fallback
+            // Raw JSONL fallback (H2: project into unified out_cols without overwriting existing columns)
             for s in &chunk.streams {
                 blocks_read_set.insert(s.block_id);
             }
             let raw = arc.read_chunk_bytes(chunk)?;
-            let mut select_paths: Option<Vec<Vec<String>>> = if opts.select.is_empty() {
-                None
+            let mut select_paths: Vec<Vec<String>> = if opts.select.is_empty() {
+                out_cols.iter().map(|c| vec![c.clone()]).collect()
             } else {
-                out_cols = Some(opts.select.clone());
-                Some(opts.select.iter().map(|s| split_field_path(s)).collect())
+                out_cols.iter().map(|s| split_field_path(s)).collect()
             };
 
             for line in raw.split(|&b| b == b'\n') {
@@ -669,14 +862,6 @@ fn query_jsonl(
                 };
                 rows_scanned += 1;
 
-                if select_paths.is_none() {
-                    if let Some(obj) = val.as_object() {
-                        let cols: Vec<String> = obj.keys().cloned().collect();
-                        out_cols = Some(cols.clone());
-                        select_paths = Some(cols.iter().map(|c| vec![c.clone()]).collect());
-                    }
-                }
-
                 let matches = match filter {
                     None => true,
                     Some(expr) => expr.eval(&|path| {
@@ -684,17 +869,33 @@ fn query_jsonl(
                     }),
                 };
                 if matches {
-                    if let Some(ref spaths) = select_paths {
-                        let row_vals = spaths
-                            .iter()
-                            .map(|sp| {
-                                resolve_json_path(&val, sp)
-                                    .cloned()
-                                    .unwrap_or(serde_json::Value::Null)
-                            })
-                            .collect();
-                        rows_out.push(row_vals);
+                    if opts.select.is_empty() {
+                        if let Some(obj) = val.as_object() {
+                            let mut added = 0usize;
+                            for k in obj.keys() {
+                                if out_cols_set.insert(k.clone()) {
+                                    out_cols.push(k.clone());
+                                    select_paths.push(vec![k.clone()]);
+                                    added += 1;
+                                }
+                            }
+                            if added > 0 {
+                                for prev_row in &mut rows_out {
+                                    prev_row.resize(out_cols.len(), serde_json::Value::Null);
+                                }
+                            }
+                        }
                     }
+
+                    let row_vals = select_paths
+                        .iter()
+                        .map(|sp| {
+                            resolve_json_path(&val, sp)
+                                .cloned()
+                                .unwrap_or(serde_json::Value::Null)
+                        })
+                        .collect();
+                    rows_out.push(row_vals);
                 }
             }
         }
@@ -702,7 +903,7 @@ fn query_jsonl(
 
     let rows_matched = rows_out.len();
     Ok(QueryResult {
-        columns: out_cols.unwrap_or_else(|| opts.select.clone()),
+        columns: out_cols,
         rows: rows_out,
         stats: QueryStats {
             rows_scanned,

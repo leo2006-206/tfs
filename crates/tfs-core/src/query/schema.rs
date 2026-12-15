@@ -42,16 +42,18 @@ pub fn inspect_schema(arc: &Archive, entry_idx: usize) -> Result<EntrySchema> {
         )));
     }
 
-    let first = &chunks[0];
-    match first.transform {
-        TransformKind::Tabular => {
-            let meta_bytes = first
-                .transform_meta
-                .as_deref()
-                .ok_or_else(|| TfsError::InvalidFormat("tabular chunk missing meta".into()))?;
-            let meta = parse_tabular_meta(meta_bytes)?;
-            let mut total_rows = 0u64;
-            for c in chunks {
+    let first_tabular = chunks.iter().find(|c| c.transform == TransformKind::Tabular);
+    let first_jsonl = chunks.iter().find(|c| c.transform == TransformKind::Jsonl);
+
+    if let Some(tab_chunk) = first_tabular {
+        let meta_bytes = tab_chunk
+            .transform_meta
+            .as_deref()
+            .ok_or_else(|| TfsError::InvalidFormat("tabular chunk missing meta".into()))?;
+        let meta = parse_tabular_meta(meta_bytes)?;
+        let mut total_rows = 0u64;
+        for (ci, c) in chunks.iter().enumerate() {
+            if c.transform == TransformKind::Tabular {
                 if let Some(mb) = c.transform_meta.as_deref() {
                     if let Ok(m) = parse_tabular_meta(mb) {
                         total_rows += m.num_rows as u64;
@@ -60,25 +62,34 @@ pub fn inspect_schema(arc: &Archive, entry_idx: usize) -> Result<EntrySchema> {
                         }
                     }
                 }
+            } else {
+                // Mixed Tabular + Raw continuation chunk: include its rows in total count
+                let mut raw_rows = c.line_count;
+                if ci == 0 {
+                    raw_rows = raw_rows.saturating_sub(1);
+                }
+                total_rows += raw_rows;
             }
-            Ok(EntrySchema::Tabular {
-                path: entry.path.clone(),
-                delimiter: if meta.delimiter == b'\t' {
-                    "\\t".to_string()
-                } else {
-                    (meta.delimiter as char).to_string()
-                },
-                columns: meta.col_names,
-                row_count: Some(total_rows),
-                transform: "tabular".to_string(),
-                from_metadata_only: true,
-            })
         }
+        return Ok(EntrySchema::Tabular {
+            path: entry.path.clone(),
+            delimiter: if meta.delimiter == b'\t' {
+                "\\t".to_string()
+            } else {
+                (meta.delimiter as char).to_string()
+            },
+            columns: meta.col_names,
+            row_count: Some(total_rows),
+            transform: "tabular".to_string(),
+            from_metadata_only: true,
+        });
+    }
 
-        TransformKind::Jsonl => {
-            let mut key_set = BTreeSet::new();
-            let mut shape_set: BTreeMap<Vec<String>, ()> = BTreeMap::new();
-            for c in chunks {
+    if first_jsonl.is_some() {
+        let mut key_set = BTreeSet::new();
+        let mut shape_set: BTreeMap<Vec<String>, ()> = BTreeMap::new();
+        for c in chunks {
+            if c.transform == TransformKind::Jsonl {
                 if let Some(mb) = c.transform_meta.as_deref() {
                     if let Ok(m) = parse_jsonl_meta(mb) {
                         for k in &m.key_names {
@@ -95,16 +106,19 @@ pub fn inspect_schema(arc: &Archive, entry_idx: usize) -> Result<EntrySchema> {
                     }
                 }
             }
-            Ok(EntrySchema::Jsonl {
-                path: entry.path.clone(),
-                keys: key_set.into_iter().collect(),
-                schema_shapes: shape_set.into_keys().collect(),
-                line_count: entry.line_count,
-                transform: "jsonl".to_string(),
-                from_metadata_only: true,
-            })
         }
+        return Ok(EntrySchema::Jsonl {
+            path: entry.path.clone(),
+            keys: key_set.into_iter().collect(),
+            schema_shapes: shape_set.into_keys().collect(),
+            line_count: entry.line_count,
+            transform: "jsonl".to_string(),
+            from_metadata_only: true,
+        });
+    }
 
+    let first = &chunks[0];
+    match first.transform {
         _ => {
             // Fallback: inspect first chunk bytes for raw-stored CSV/TSV or JSONL
             let raw = arc.read_chunk_bytes(first)?;

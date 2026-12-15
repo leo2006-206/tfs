@@ -44,20 +44,25 @@ pub struct TabularMeta {
     pub header_row: Option<Vec<u8>>,
 }
 
-struct ParsedRow<'a> {
-    fields: Vec<&'a [u8]>,
-    raw_line: &'a [u8],
-    eol: Eol,
+pub(crate) struct ParsedRow<'a> {
+    pub(crate) fields: Vec<&'a [u8]>,
+    pub(crate) raw_line: &'a [u8],
+    pub(crate) eol: Eol,
 }
 
 /// Strict RFC-4180-aware byte-slice parser that preserves quotes verbatim and supports
 /// embedded newlines inside quoted fields. Returns `None` if a quote is left unclosed at EOF.
-fn parse_csv_rows(data: &[u8], delim: u8) -> Option<Vec<ParsedRow<'_>>> {
+pub(crate) fn parse_csv_rows(data: &[u8], delim: u8) -> Option<Vec<ParsedRow<'_>>> {
+    parse_csv_rows_limit(data, delim, usize::MAX)
+}
+
+/// Parse at most `max_rows` complete RFC-4180 rows from `data`.
+fn parse_csv_rows_limit(data: &[u8], delim: u8, max_rows: usize) -> Option<Vec<ParsedRow<'_>>> {
     let mut rows = Vec::new();
     let mut i = 0usize;
     let n = data.len();
 
-    'outer: while i < n {
+    'outer: while i < n && rows.len() < max_rows {
         let row_start = i;
         let mut fields = Vec::new();
         let mut field_start = i;
@@ -125,10 +130,10 @@ fn parse_csv_rows(data: &[u8], delim: u8) -> Option<Vec<ParsedRow<'_>>> {
 }
 
 fn detect_delimiter(data: &[u8]) -> Option<u8> {
-    // Inspect first 16 lines to choose ',' vs '\t'
+    // Inspect up to 64 lines to choose ',' vs '\t' (matches <=20% ragged tolerance)
     let mut lines = Vec::new();
     let mut pos = 0;
-    while pos < data.len() && lines.len() < 16 {
+    while pos < data.len() && lines.len() < 64 {
         let end = memchr::memchr(b'\n', &data[pos..])
             .map(|r| pos + r)
             .unwrap_or(data.len());
@@ -174,7 +179,7 @@ fn count_unquoted(line: &[u8], delim: u8) -> usize {
     cnt
 }
 
-fn strip_comment_preamble(data: &[u8]) -> (&[u8], &[u8]) {
+pub(crate) fn strip_comment_preamble(data: &[u8]) -> (&[u8], &[u8]) {
     let mut pos = 0usize;
     while pos < data.len() && data[pos] == b'#' {
         if let Some(rel) = memchr::memchr(b'\n', &data[pos..]) {
@@ -185,6 +190,59 @@ fn strip_comment_preamble(data: &[u8]) -> (&[u8], &[u8]) {
         }
     }
     (&data[..pos], &data[pos..])
+}
+
+/// Lightweight CSV/TSV header extractor for multi-chunk header propagation (`H11`).
+/// Skips `#` comment preamble and parses only the first complete RFC-4180 header row
+/// (plus up to 63 sample rows for delimiter disambiguation), with no 64 KB byte cap
+/// and no 4-row minimum requirement.
+pub fn extract_tabular_header(data: &[u8]) -> Option<(u8, Vec<String>)> {
+    let (_preamble, body) = strip_comment_preamble(data);
+    if body.is_empty() {
+        return None;
+    }
+
+    let mut best: Option<(u8, Vec<String>, usize, usize)> = None;
+    for delim in *b",\t" {
+        let Some(rows) = parse_csv_rows_limit(body, delim, 64) else {
+            continue;
+        };
+        if rows.is_empty() {
+            continue;
+        }
+        let header_cols = rows[0].fields.len();
+        if header_cols < 2 {
+            continue;
+        }
+        let data_rows = rows.len() - 1;
+        let matching = rows[1..]
+            .iter()
+            .filter(|r| r.fields.len() == header_cols)
+            .count();
+        // If there are data rows, require at least 50% to match header width (or all if 1 row).
+        if data_rows > 0 && matching * 2 < data_rows {
+            continue;
+        }
+        let names: Vec<String> = rows[0]
+            .fields
+            .iter()
+            .map(|f| {
+                let s = String::from_utf8_lossy(f).into_owned();
+                s.trim_matches('"').to_string()
+            })
+            .collect();
+        let better = match &best {
+            None => true,
+            Some((_, _, best_match, best_cols)) => {
+                (matching, header_cols) > (*best_match, *best_cols)
+            }
+        };
+        if better {
+            best = Some((delim, names, matching, header_cols));
+        }
+    }
+
+    best.map(|(d, names, _, _)| (d, names))
 }
 
 /// Parse a float/decimal cell into `(scaled_value, frac_digits)` if it is a clean ASCII decimal
@@ -386,8 +444,9 @@ pub fn encode_tabular(
         },
     };
 
+    let min_rows = if known_header.is_some() { 1 } else { 4 };
     let rows = match parse_csv_rows(body, delim) {
-        Some(r) if r.len() >= 4 => r,
+        Some(r) if r.len() >= min_rows => r,
         _ => return Ok(None),
     };
 

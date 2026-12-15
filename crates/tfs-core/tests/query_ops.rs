@@ -92,7 +92,7 @@ fn tabular_schema_and_column_pruned_query() {
     assert!(!res.rows.is_empty());
     assert!(res.rows.len() <= 10);
     for row in &res.rows {
-        let lat: f64 = row[1].as_str().unwrap().parse().unwrap();
+        let lat = row[1].as_f64().unwrap();
         assert!(lat >= 200.0);
     }
 

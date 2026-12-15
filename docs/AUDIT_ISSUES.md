@@ -11,10 +11,10 @@
 | Severity | IDs | Count | Open | Fixed |
 |---|---|---:|---:|---:|
 | **Critical** | C1–C9 | 9 | 0 | 9 |
-| **High** | H1–H14 | 14 | 12 | 2 |
-| **Medium** | M1–M15 | 15 | 15 | 0 |
+| **High** | H1–H14 | 14 | 0 | 14 |
+| **Medium** | M1–M15 | 15 | 13 | 2 |
 | **Low / UX & Docs** | U1–U10 | 10 | 10 | 0 |
-| **Total** | | **48** | **37** | **11** |
+| **Total** | | **48** | **23** | **25** |
 
 ---
 
@@ -69,62 +69,62 @@
 
 ## High (H1–H14)
 
-- [ ] **H1. Guaranteed UTF-8 Char-Boundary Panic in `--where` String Escapes (CLI & Python)**
+- [x] **H1. Guaranteed UTF-8 Char-Boundary Panic in `--where` String Escapes (CLI & Python)**
   - **Files:** `crates/tfs-core/src/query/expr.rs:317-335`
   - **Root Cause:** Consumes 1 byte after `\` inside string literals, landing mid-codepoint on multi-byte UTF-8 (`"a == '\é'"`) and panicking.
   - **Fix Direction:** Decode next char via `s[i..].chars().next()` and advance by `ch.len_utf8()`.
 
-- [ ] **H2. Multi-Chunk JSONL Query Corrupts Column Alignment & Row Widths**
+- [x] **H2. Multi-Chunk JSONL Query Corrupts Column Alignment & Row Widths**
   - **Files:** `crates/tfs-core/src/query/engine.rs:459-469,594-609,622-649`
   - **Root Cause:** Across chunks with no `--select`, `Jsonl` chunks emit rows ordered by per-chunk `meta.key_names` while `out_cols` is frozen from chunk 0; `Raw` fallback overwrites `out_cols` with different column order/width.
   - **Fix Direction:** Establish unified column list across all chunks (or lock `out_cols` and project every `Jsonl` and `Raw` chunk into `out_cols` consistently).
 
-- [ ] **H3. Mixed `Tabular` + `Raw` Multi-Chunk CSV Query Returns 0 Rows & `schema` Undercounts Rows**
+- [x] **H3. Mixed `Tabular` + `Raw` Multi-Chunk CSV Query Returns 0 Rows & `schema` Undercounts Rows**
   - **Files:** `crates/tfs-core/src/query/engine.rs:126-145,245-252`, `crates/tfs-core/src/query/schema.rs:53-63`
   - **Root Cause:** `raw_header_cache` is never populated from `Tabular` chunks, so a subsequent `Raw` chunk eats its first data row as headers; `inspect_schema` ignores `Raw` chunks when counting rows; `Raw` query path splits on `\n` (breaking multiline quoted CSV fields).
   - **Fix Direction:** Populate `raw_header_cache` from `Tabular` chunks; count rows across all chunks in `inspect_schema`; use RFC-4180 parser in `Raw` tabular query fallback.
 
-- [ ] **H4. All 4 `README.md` Python API Quickstart Snippets Crash with `TypeError`**
+- [x] **H4. All 4 `README.md` Python API Quickstart Snippets Crash with `TypeError`**
   - **Files:** `README.md:196-213`, `crates/tfs-py/src/lib.rs:178-182,417-424,468-479`, `crates/tfs-core/src/query/engine.rs:101-109`
   - **Root Cause:** Mismatches between README examples and `tfs-py` signatures (`slice(1, 10)` vs `(member, start, end)`, `fixed_string` vs `fixed_strings`, `compress`/`decompress` vs `compress_fn`/`decompress_fn`, and string vs numeric CSV cell values in `read_columns`).
   - **Fix Direction:** Align Python API ergonomics & kwargs (supporting intuitive calls), update README, and add an automated test running every README Python snippet.
 
-- [ ] **H5. `BrokenPipe` Panics in `ls`, `find`, `wc`, `grep -l`, and `--json` Commands**
+- [x] **H5. `BrokenPipe` Panics in `ls`, `find`, `wc`, `grep -l`, and `--json` Commands**
   - **Files:** `crates/tfs-cli/src/main.rs:416,490-993`
   - **Root Cause:** Uses `println!` instead of fallible `writeln!` on locked stdout, panicking on `EPIPE` when piped to `head`, etc.
   - **Fix Direction:** Route all CLI stdout writes through a helper returning `io::Result<()>` and exit 0 cleanly on `ErrorKind::BrokenPipe`.
 
-- [ ] **H6. `read_columns` Corrupts Column Lengths on Duplicate Column Names & Reorders Keys**
+- [x] **H6. `read_columns` Corrupts Column Lengths on Duplicate Column Names & Reorders Keys**
   - **Files:** `crates/tfs-core/src/query/engine.rs:81-99`
   - **Root Cause:** Inserts into `BTreeMap` and appends once per selected occurrence, creating `2x`-length columns on duplicate names and sorting keys alphabetically instead of preserving requested order.
   - **Fix Direction:** Deduplicate or reject duplicate column names and return an ordered `Vec<(String, Vec<Value>)>` so Python preserves requested column order.
 
-- [ ] **H7. `tfs.register_codec` Allows Overwriting Built-In Codecs & Skips Callability Check**
+- [x] **H7. `tfs.register_codec` Allows Overwriting Built-In Codecs & Skips Callability Check**
   - **Files:** `crates/tfs-py/src/lib.rs:178-192`, `crates/tfs-core/src/codec/mod.rs:238-241`
   - **Root Cause:** Can overwrite reserved built-in IDs (`store`, `zstd`, `lz4`, `xz`) globally (breaking footer reads) and accepts non-callables until invocation.
   - **Fix Direction:** Reject built-in codec overwrites and validate `is_callable()` on registration.
 
-- [ ] **H8. `tfs pack` Silently Destroys Source File on Self-Overwrite & Recursively Packs Output Into Itself**
+- [x] **H8. `tfs pack` Silently Destroys Source File on Self-Overwrite & Recursively Packs Output Into Itself**
   - **Files:** `crates/tfs-core/src/container/writer.rs:153-238,726`
   - **Root Cause:** No self-overwrite check, no output exclusion when output is inside an input directory, and non-atomic `File::create(output)`.
   - **Fix Direction:** Canonicalize paths to reject output == input, exclude output path from directory walk, and write via sibling tempfile + atomic rename (after `--verify` if enabled).
 
-- [ ] **H9. Top-Level Dotted JSONL Keys Return `null` & Backtick Dotted Identifiers Fail in `--where`**
+- [x] **H9. Top-Level Dotted JSONL Keys Return `null` & Backtick Dotted Identifiers Fail in `--where`**
   - **Files:** `crates/tfs-core/src/query/engine.rs:214,468-483,585-605`, `crates/tfs-core/src/query/expr.rs:342-354,510-522`
   - **Root Cause:** `query_jsonl` splits `meta.key_names` on `.` before checking exact top-level keys; backtick-quoted identifiers in `--where` emit `Tok::Ident` and still get dot-split.
   - **Fix Direction:** Check exact `key_map.get(full_name)` before dot-splitting; introduce `Tok::QuotedIdent` that is never dot-split.
 
-- [ ] **H10. Duplicate CSV Column Names Silently Destroy Earlier Column Data & Duplicate Last Column**
+- [x] **H10. Duplicate CSV Column Names Silently Destroy Earlier Column Data & Duplicate Last Column**
   - **Files:** `crates/tfs-core/src/query/engine.rs:139-164,254-270`
   - **Root Cause:** `col_map` overwrites earlier indices for duplicate headers, causing even unprojected `tfs query` to drop earlier columns and duplicate the last one.
   - **Fix Direction:** Address columns by index `0..col_names.len()` when `select` is empty; handle/disambiguate duplicates cleanly.
 
-- [ ] **H11. Multi-Chunk Wide CSVs (Rows >= ~33 KB) Lose Header Propagation & Return `null` for Chunks `1..K`**
+- [x] **H11. Multi-Chunk Wide CSVs (Rows >= ~33 KB) Lose Header Propagation & Return `null` for Chunks `1..K`**
   - **Files:** `crates/tfs-core/src/container/writer.rs:531-543`
   - **Root Cause:** Sniffs chunk 0 header by running full `encode_tabular` (needs >= 4 rows) on a truncated 64 KB prefix, gated on `kind == DetectedKind::Tabular`. Fails on wide rows or split quotes and skips forced `--transform tabular`.
   - **Fix Direction:** Parse only preamble + first complete header row from chunk 0 (no 64 KB cap / 4-row requirement), and propagate whenever tabular transform is enabled.
 
-- [ ] **H12. `tfs schema` Succeeds While `tfs query` Refuses Forced `--transform tabular`/`jsonl` Files Sniffed as `Text`**
+- [x] **H12. `tfs schema` Succeeds While `tfs query` Refuses Forced `--transform tabular`/`jsonl` Files Sniffed as `Text`**
   - **Files:** `crates/tfs-core/src/query/schema.rs:46-106`, `crates/tfs-core/src/query/engine.rs:69-77`
   - **Root Cause:** `query_entry` checks `entry.kind` only instead of chunk `transform` first.
   - **Fix Direction:** Dispatch on chunk `TransformKind::Tabular`/`TransformKind::Jsonl` before falling back to `entry.kind`.
@@ -149,14 +149,14 @@
 - [ ] **M4. Global `--max-bytes` ignored by most commands, emits invalid JSON, exceeds cap by 1 byte, and splits UTF-8 codepoints** (`tfs-cli/src/main.rs:407-449`)
 - [ ] **M5. `parse_target` breaks on paths containing `.tfs:` and non-`.tfs` archives with colons in member names** (`tfs-cli/src/main.rs:352-368`)
 - [ ] **M6. Query expression parser/evaluator quirks** (RHS ident -> string literal, no scientific notation `1e2`, `1e-12` epsilon / `>2^53` precision loss, `"NaN"` `!=` false, nonexistent columns silently returning `null`/0 rows, empty vs `""`, undocumented `~`/`=`) (`query/expr.rs:123-216,364,485`)
-- [ ] **M7. Python binding exception types, lifecycle & `read_text()`** (`TfsError::Io` -> `RuntimeError` instead of `OSError`, CLI syntax in errors, no-op `__exit__`/no `close()`, lossy `read_text()`, `pack([], out)` empty archive, `member` ignoring `globs`) (`tfs-py/src/lib.rs:25-31,284-303,380-390`)
+- [x] **M7. Python binding exception types, lifecycle & `read_text()`** (`TfsError::Io` -> `RuntimeError` instead of `OSError`, CLI syntax in errors, no-op `__exit__`/no `close()`, lossy `read_text()`, `pack([], out)` empty archive, `member` ignoring `globs`) (`tfs-py/src/lib.rs:25-31,284-303,380-390`)
 - [ ] **M8. Packing symlink handling, double/triple-read TOCTOU, repeated `File::open` on read, lossy non-UTF-8 paths** (`writer.rs:159-218,426,503,633`, `reader.rs:216`)
 - [ ] **M9. Integer overflow on `block_size_kib * 1024` & `chunk_size_kib * 1024`, silent `0` clamping** (`tfs-cli/src/main.rs:528-529`, `tfs-py/src/lib.rs:235-236`)
 - [ ] **M10. Negative compression levels (`--level -1`) rejected by clap & unvalidated per-codec ranges** (`tfs-cli/src/main.rs:126-127`)
 - [ ] **M11. `tfs grep -i -F` uses ASCII-only lowercasing (misses Unicode case-insensitive matches)** (`ops/mod.rs:479-480,498-501`)
 - [ ] **M12. `tfs grep -l` ignores `--max-matches`, and `grep -m 0` scans entire archive / returns 1 match in direct path** (`ops/mod.rs:712-738,1029-1032`)
 - [ ] **M13. `tfs grep` binary-entry inconsistency (skips binary on archive target, searches on explicit `:member`)** (`ops/mod.rs:955-970`)
-- [ ] **M14. `tfs-py` swallows `KeyboardInterrupt`/`SystemExit` in custom codecs + API edge cases** (`list(glob)` single str, `select=[]` == all cols, `pack` iterable support, `bytes` vs `list[int]` codec output, `unregister_codec` & GIL-safe `Drop`) (`tfs-py/src/lib.rs:110-164,330-351,525-541`)
+- [x] **M14. `tfs-py` swallows `KeyboardInterrupt`/`SystemExit` in custom codecs + API edge cases** (`list(glob)` single str, `select=[]` == all cols, `pack` iterable support, `bytes` vs `list[int]` codec output, `unregister_codec` & GIL-safe `Drop`) (`tfs-py/src/lib.rs:110-164,330-351,525-541`)
 - [ ] **M15. `schema` & `query` output bugs** (raw CSV comment preamble overcount, ragged-row count mismatch, mixed JSONL+Raw schema, `--format jsonl` key reordering, `column_pruned` when 1 block, CSV header `trim_matches('"')`, JSONL raw escaped keys) (`query/schema.rs:78-149,174`, `tfs-cli/src/main.rs:997-1006`, `query/engine.rs:175`, `tabular.rs:402`, `jsonl.rs:92,332`)
 
 ---

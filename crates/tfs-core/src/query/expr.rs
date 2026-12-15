@@ -62,6 +62,20 @@ impl Expr {
         Ok(expr)
     }
 
+    /// Collect all field paths referenced by this expression (for top-level dotted key pruning).
+    pub fn referenced_paths(&self, out: &mut Vec<Vec<String>>) {
+        match self {
+            Self::And(a, b) | Self::Or(a, b) => {
+                a.referenced_paths(out);
+                b.referenced_paths(out);
+            }
+            Self::Not(inner) => inner.referenced_paths(out),
+            Self::Cmp { field, .. } => {
+                out.push(field.clone());
+            }
+        }
+    }
+
     /// Collect all top-level column/key names referenced by this expression (for column pruning).
     pub fn referenced_roots(&self, out: &mut BTreeSet<String>) {
         match self {
@@ -239,6 +253,7 @@ enum Tok {
     Not,
     Op(CmpOp),
     Ident(String),
+    QuotedIdent(String),
     Str(String),
     Num(f64),
     Bool(bool),
@@ -320,14 +335,15 @@ fn tokenize(s: &str) -> Result<Vec<Tok>> {
                 while i < n {
                     if bytes[i] == b'\\' && i + 1 < n {
                         i += 1;
-                        let ch = match bytes[i] {
-                            b'n' => '\n',
-                            b't' => '\t',
-                            b'r' => '\r',
-                            other => other as char,
+                        let next_ch = s[i..].chars().next().unwrap();
+                        let ch = match next_ch {
+                            'n' => '\n',
+                            't' => '\t',
+                            'r' => '\r',
+                            other => other,
                         };
                         buf.push(ch);
-                        i += 1;
+                        i += next_ch.len_utf8();
                         continue;
                     }
                     if bytes[i] == q {
@@ -353,7 +369,7 @@ fn tokenize(s: &str) -> Result<Vec<Tok>> {
                 if i >= n {
                     return Err(TfsError::Query("unterminated backtick identifier".into()));
                 }
-                out.push(Tok::Ident(s[start..i].to_string()));
+                out.push(Tok::QuotedIdent(s[start..i].to_string()));
                 i += 1;
             }
             _ => {
@@ -495,8 +511,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_cmp(&mut self) -> Result<Expr> {
-        let field_str = match self.next() {
-            Some(Tok::Ident(s)) => s,
+        let (field_str, is_quoted) = match self.next() {
+            Some(Tok::Ident(s)) => (s, false),
+            Some(Tok::QuotedIdent(s)) => (s, true),
             other => {
                 return Err(TfsError::Query(format!(
                     "expected field name, got {:?}",
@@ -543,7 +560,11 @@ impl<'a> Parser<'a> {
             None
         };
 
-        let field = split_field_path(&field_str);
+        let field = if is_quoted {
+            vec![field_str]
+        } else {
+            split_field_path(&field_str)
+        };
         Ok(Expr::Cmp {
             field,
             op,

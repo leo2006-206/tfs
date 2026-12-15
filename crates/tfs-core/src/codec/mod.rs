@@ -300,6 +300,9 @@ impl ByteCodec for XzCodec {
     }
 }
 
+/// Built-in reserved codec IDs that cannot be overwritten or unregistered.
+pub const BUILTIN_CODEC_IDS: [&str; 4] = ["store", "zstd", "lz4", "xz"];
+
 /// Thread-safe runtime registry for built-in and user-supplied codecs.
 #[derive(Default)]
 pub struct CodecRegistry {
@@ -307,6 +310,10 @@ pub struct CodecRegistry {
 }
 
 impl CodecRegistry {
+    pub fn is_builtin(id: &str) -> bool {
+        BUILTIN_CODEC_IDS.contains(&id)
+    }
+
     pub fn with_builtins() -> Self {
         let reg = Self::default();
         reg.register(Arc::new(StoreCodec));
@@ -319,6 +326,33 @@ impl CodecRegistry {
     pub fn register(&self, codec: Arc<dyn ByteCodec>) {
         let mut guard = self.codecs.write().expect("codec registry poisoned");
         guard.insert(codec.id().to_string(), codec);
+    }
+
+    /// Register a custom codec while refusing to overwrite built-in reserved codecs (`H7`).
+    pub fn register_custom(&self, codec: Arc<dyn ByteCodec>) -> Result<()> {
+        let id = codec.id();
+        if id.trim().is_empty() {
+            return Err(TfsError::InvalidFormat("codec id cannot be empty".into()));
+        }
+        if Self::is_builtin(id) {
+            return Err(TfsError::InvalidFormat(format!(
+                "cannot overwrite built-in codec '{id}'"
+            )));
+        }
+        let mut guard = self.codecs.write().expect("codec registry poisoned");
+        guard.insert(id.to_string(), codec);
+        Ok(())
+    }
+
+    /// Remove a previously registered custom codec (`M14`). Refuses built-in codecs.
+    pub fn unregister(&self, id: &str) -> Result<bool> {
+        if Self::is_builtin(id) {
+            return Err(TfsError::InvalidFormat(format!(
+                "cannot unregister built-in codec '{id}'"
+            )));
+        }
+        let mut guard = self.codecs.write().expect("codec registry poisoned");
+        Ok(guard.remove(id).is_some())
     }
 
     pub fn get(&self, id: &str) -> Result<Arc<dyn ByteCodec>> {
