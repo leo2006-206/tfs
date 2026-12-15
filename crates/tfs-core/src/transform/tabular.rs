@@ -192,6 +192,19 @@ pub(crate) fn strip_comment_preamble(data: &[u8]) -> (&[u8], &[u8]) {
     (&data[..pos], &data[pos..])
 }
 
+/// Unquote a single RFC-4180 CSV header cell (`"a""b"` -> `a"b`).
+pub(crate) fn unquote_csv_header(raw: &[u8]) -> String {
+    let s = String::from_utf8_lossy(raw);
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        let inner = &s[1..s.len() - 1];
+        if inner.contains("\"\"") {
+            return inner.replace("\"\"", "\"");
+        }
+        return inner.to_string();
+    }
+    s.into_owned()
+}
+
 /// Lightweight CSV/TSV header extractor for multi-chunk header propagation (`H11`).
 /// Skips `#` comment preamble and parses only the first complete RFC-4180 header row
 /// (plus up to 63 sample rows for delimiter disambiguation), with no 64 KB byte cap
@@ -226,10 +239,7 @@ pub fn extract_tabular_header(data: &[u8]) -> Option<(u8, Vec<String>)> {
         let names: Vec<String> = rows[0]
             .fields
             .iter()
-            .map(|f| {
-                let s = String::from_utf8_lossy(f).into_owned();
-                s.trim_matches('"').to_string()
-            })
+            .map(|f| unquote_csv_header(f))
             .collect();
         let better = match &best {
             None => true,
@@ -456,10 +466,7 @@ pub fn encode_tabular(
             let names: Vec<String> = rows[0]
                 .fields
                 .iter()
-                .map(|f| {
-                    let s = String::from_utf8_lossy(f).into_owned();
-                    s.trim_matches('"').to_string()
-                })
+                .map(|f| unquote_csv_header(f))
                 .collect();
             if names.len() < 2 {
                 return Ok(None);

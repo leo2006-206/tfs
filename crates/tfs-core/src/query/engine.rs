@@ -207,6 +207,7 @@ fn csv_cell_to_json(raw: &str) -> serde_json::Value {
         }
         FieldVal::OwnedStr(s) => serde_json::Value::String(s),
         FieldVal::Bool(b) => serde_json::Value::Bool(b),
+        FieldVal::Int(i) => serde_json::json!(i),
         FieldVal::Num(n) => serde_json::json!(n),
     }
 }
@@ -478,7 +479,7 @@ fn query_tabular(
             rows_matched,
             blocks_read: blocks_read_set.len(),
             blocks_total,
-            column_pruned: any_pruned,
+            column_pruned: any_pruned && blocks_read_set.len() < blocks_total,
         },
     })
 }
@@ -542,9 +543,12 @@ fn eval_raw_json_slice<'a>(raw: &'a [u8], rest: &[String]) -> Option<FieldVal<'a
                 return std::str::from_utf8(inner).ok().map(FieldVal::Str);
             }
         }
-        // Fast numeric primitive
+        // Fast numeric primitive (preserve exact i64 precision for integers > 2^53)
         if !raw.is_empty() && (raw[0].is_ascii_digit() || raw[0] == b'-') {
             if let Ok(s) = std::str::from_utf8(raw) {
+                if let Ok(i) = s.parse::<i64>() {
+                    return Some(FieldVal::Int(i));
+                }
                 if let Ok(n) = s.parse::<f64>() {
                     return Some(FieldVal::Num(n));
                 }
@@ -910,7 +914,7 @@ fn query_jsonl(
             rows_matched,
             blocks_read: blocks_read_set.len(),
             blocks_total,
-            column_pruned: any_pruned,
+            column_pruned: any_pruned && blocks_read_set.len() < blocks_total,
         },
     })
 }

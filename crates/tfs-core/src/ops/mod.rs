@@ -450,8 +450,37 @@ pub fn slice_lines(
         return Ok(Vec::new());
     }
 
+    let entry = &arc.entries()[entry_idx];
     let chunks = arc.entry_chunks(entry_idx)?;
     let mut out = Vec::new();
+
+    // M1: Binary/legacy entries may have `line_count == None` (and chunk `line_count == 0`).
+    // Fall back to sequential byte scan so `head`/`tail`/`slice` work consistently on all entries.
+    if entry.line_count.is_none() {
+        let bytes = arc.read_entry_bytes(entry_idx)?;
+        let mut cur_line = 0u64;
+        let mut pos = 0usize;
+        while pos < bytes.len() && cur_line < end0_excl {
+            let line_end = match memchr::memchr(b'\n', &bytes[pos..]) {
+                Some(rel) => pos + rel,
+                None => bytes.len(),
+            };
+            if cur_line >= start0 {
+                let mut slice = &bytes[pos..line_end];
+                if slice.ends_with(b"\r") {
+                    slice = &slice[..slice.len() - 1];
+                }
+                out.push((cur_line + 1, String::from_utf8_lossy(slice).into_owned()));
+            }
+            cur_line += 1;
+            pos = if line_end < bytes.len() {
+                line_end + 1
+            } else {
+                bytes.len()
+            };
+        }
+        return Ok(out);
+    }
 
     for chunk in chunks {
         let c_start = chunk.line_start;
@@ -547,11 +576,17 @@ pub fn wc_entries(arc: &Archive, indices: &[usize], count_words: bool) -> Result
 
             let chunks = arc.entry_chunks(idx)?;
             let mut words = 0u64;
-            let mut lines = 0u64;
+            let mut newlines = 0u64;
+            let mut total_bytes = 0usize;
+            let mut last_byte: Option<u8> = None;
             let mut in_word = false;
             for chunk in chunks {
                 let b = arc.read_chunk_bytes(chunk)?;
-                lines += chunk.line_count;
+                total_bytes += b.len();
+                if let Some(&lb) = b.last() {
+                    last_byte = Some(lb);
+                }
+                newlines += memchr::memchr_iter(b'\n', &b).count() as u64;
                 for &ch in &b {
                     let ws = ch.is_ascii_whitespace();
                     if !ws && !in_word {
@@ -560,9 +595,19 @@ pub fn wc_entries(arc: &Archive, indices: &[usize], count_words: bool) -> Result
                     in_word = !ws;
                 }
             }
-            if let Some(lc) = entry.line_count {
-                lines = lc;
-            }
+            // M1: Match `wc --fast` logical line count consistently for both text & binary entries.
+            let lines = match entry.line_count {
+                Some(lc) => lc,
+                None => {
+                    if total_bytes == 0 {
+                        0
+                    } else if last_byte == Some(b'\n') {
+                        newlines
+                    } else {
+                        newlines + 1
+                    }
+                }
+            };
             Ok(WcStat {
                 path: entry.path.clone(),
                 lines,
@@ -610,14 +655,19 @@ enum Matcher {
         needle: Vec<u8>,
         finder: memmem::Finder<'static>,
     },
-    FixedLower(String),
 }
 
 impl Matcher {
     fn build(pattern: &str, fixed: bool, ignore_case: bool) -> Result<Self> {
         if fixed {
             if ignore_case {
-                Ok(Self::FixedLower(pattern.to_ascii_lowercase()))
+                // M11: Use regex with full Unicode case-folding on escaped literal pattern.
+                let escaped = regex::escape(pattern);
+                let re = RegexBuilder::new(&escaped)
+                    .case_insensitive(true)
+                    .build()
+                    .map_err(|e| TfsError::Query(format!("invalid pattern '{pattern}': {e}")))?;
+                Ok(Self::Regex(re))
             } else {
                 let needle = pattern.as_bytes().to_vec();
                 let finder = memmem::Finder::new(&needle).into_owned();
@@ -635,10 +685,6 @@ impl Matcher {
     fn is_match_bytes(&self, line: &[u8]) -> bool {
         match self {
             Self::FixedExact { finder, .. } => finder.find(line).is_some(),
-            Self::FixedLower(lower_pat) => {
-                let s = String::from_utf8_lossy(line).to_ascii_lowercase();
-                s.contains(lower_pat)
-            }
             Self::Regex(re) => {
                 let s = String::from_utf8_lossy(line);
                 re.is_match(&s)
@@ -737,6 +783,9 @@ fn try_grep_log_template_direct(
     cap: usize,
     files_with_matches: bool,
 ) -> Result<Option<Vec<GrepMatch>>> {
+    if cap == 0 {
+        return Ok(Some(Vec::new()));
+    }
     if chunk.transform != TransformKind::LogTemplate {
         return Ok(None);
     }
@@ -1124,13 +1173,50 @@ fn grep_single_chunk(
     Ok(chunk_matches)
 }
 
+/// Fill in `before`/`after` context lines that cross chunk boundaries (`M3`).
+fn fill_cross_chunk_context(
+    arc: &Archive,
+    entry_idx: usize,
+    chunk: &ChunkDesc,
+    context: usize,
+    total_lines: u64,
+    matches: &mut [GrepMatch],
+) -> Result<()> {
+    if context == 0 || matches.is_empty() {
+        return Ok(());
+    }
+    let chunk_first_1 = chunk.line_start + 1;
+    let chunk_last_1 = chunk.line_start + chunk.line_count;
+    let ctx = context as u64;
+
+    for m in matches.iter_mut() {
+        let want_before_start = m.line_number.saturating_sub(ctx).max(1);
+        if want_before_start < chunk_first_1 && chunk.line_start > 0 {
+            let mut prefix = slice_lines(arc, entry_idx, want_before_start, Some(chunk.line_start))?;
+            prefix.extend(std::mem::take(&mut m.before));
+            m.before = prefix;
+        }
+        let want_after_end = m.line_number.saturating_add(ctx).min(total_lines);
+        if want_after_end > chunk_last_1 {
+            let suffix = slice_lines(arc, entry_idx, chunk_last_1 + 1, Some(want_after_end))?;
+            m.after.extend(suffix);
+        }
+    }
+    Ok(())
+}
+
 /// Parallel grep across matching archive members and multi-chunk files (skips binary entries).
 pub fn grep_archive(arc: &Archive, opts: &GrepOptions) -> Result<GrepReport> {
     let matcher = Matcher::build(&opts.pattern, opts.fixed_string, opts.ignore_case)?;
 
     let target_indices: Vec<usize> = if let Some(ref m) = opts.member {
-        let (idx, _) = arc.resolve_single_entry(Some(m))?;
-        vec![idx]
+        let (idx, entry) = arc.resolve_single_entry(Some(m))?;
+        // M13: Treat binary entries consistently with archive-wide grep.
+        if entry.kind.is_text() {
+            vec![idx]
+        } else {
+            Vec::new()
+        }
     } else {
         find_entries(
             arc,
@@ -1145,26 +1231,53 @@ pub fn grep_archive(arc: &Archive, opts: &GrepOptions) -> Result<GrepReport> {
         .collect()
     };
 
-    let cap = opts.max_matches.unwrap_or(usize::MAX);
+    // M12: `--max-matches 0` returns immediately with 0 matches without scanning chunks.
+    if opts.max_matches == Some(0) {
+        return Ok(GrepReport {
+            matches: Vec::new(),
+            matched_files: Vec::new(),
+            truncated: false,
+        });
+    }
+
+    let global_cap = opts.max_matches.unwrap_or(usize::MAX);
+    // M2: Probe up to `cap + 1` matches so we know accurately when results were truncated.
+    let probe_cap = if opts.files_with_matches {
+        1
+    } else {
+        global_cap.saturating_add(1)
+    };
 
     let per_file: Vec<Result<(String, Vec<GrepMatch>)>> = if target_indices.len() == 1 {
         // Parallelize across chunks of a single large file!
         let idx = target_indices[0];
         let entry = &arc.entries()[idx];
         let chunks = arc.entry_chunks(idx)?;
+        let total_lines = entry.line_count.unwrap_or_else(|| {
+            chunks
+                .last()
+                .map(|c| c.line_start + c.line_count)
+                .unwrap_or(0)
+        });
         let chunk_res: Vec<Result<Vec<GrepMatch>>> = chunks
             .par_iter()
-            .map(|chunk| grep_single_chunk(arc, chunk, &entry.path, &matcher, opts, cap))
+            .map(|chunk| {
+                let mut cm = grep_single_chunk(arc, chunk, &entry.path, &matcher, opts, probe_cap)?;
+                if opts.context > 0 && chunks.len() > 1 && !opts.files_with_matches {
+                    fill_cross_chunk_context(arc, idx, chunk, opts.context, total_lines, &mut cm)?;
+                }
+                Ok(cm)
+            })
             .collect();
         let mut combined = Vec::new();
         for r in chunk_res {
             for m in r? {
-                if combined.len() >= cap {
+                if combined.len() >= probe_cap {
                     break;
                 }
                 combined.push(m);
             }
-            if combined.len() >= cap || (opts.files_with_matches && !combined.is_empty()) {
+            if combined.len() >= probe_cap || (opts.files_with_matches && !combined.is_empty()) {
                 break;
             }
         }
@@ -1175,13 +1288,22 @@ pub fn grep_archive(arc: &Archive, opts: &GrepOptions) -> Result<GrepReport> {
             .map(|idx| {
                 let entry = &arc.entries()[idx];
                 let chunks = arc.entry_chunks(idx)?;
+                let total_lines = entry.line_count.unwrap_or_else(|| {
+                    chunks
+                        .last()
+                        .map(|c| c.line_start + c.line_count)
+                        .unwrap_or(0)
+                });
                 let mut file_matches = Vec::new();
                 for chunk in chunks {
-                    if file_matches.len() >= cap {
+                    if file_matches.len() >= probe_cap {
                         break;
                     }
-                    let rem = cap.saturating_sub(file_matches.len());
-                    let cm = grep_single_chunk(arc, chunk, &entry.path, &matcher, opts, rem)?;
+                    let rem = probe_cap.saturating_sub(file_matches.len());
+                    let mut cm = grep_single_chunk(arc, chunk, &entry.path, &matcher, opts, rem)?;
+                    if opts.context > 0 && chunks.len() > 1 && !opts.files_with_matches {
+                        fill_cross_chunk_context(arc, idx, chunk, opts.context, total_lines, &mut cm)?;
+                    }
                     file_matches.extend(cm);
                     if opts.files_with_matches && !file_matches.is_empty() {
                         break;
@@ -1195,23 +1317,32 @@ pub fn grep_archive(arc: &Archive, opts: &GrepOptions) -> Result<GrepReport> {
     let mut matches = Vec::new();
     let mut matched_files = Vec::new();
     let mut truncated = false;
-    let global_cap = opts.max_matches.unwrap_or(usize::MAX);
 
     for res in per_file {
         let (path, fm) = res?;
         if fm.is_empty() {
             continue;
         }
-        matched_files.push(path);
         if opts.files_with_matches {
+            // M12: Respect `--max-matches` in `-l` mode as well and report truncation accurately.
+            if matched_files.len() >= global_cap {
+                truncated = true;
+                break;
+            }
+            matched_files.push(path);
             continue;
         }
+        let mut added_from_file = false;
         for m in fm {
             if matches.len() >= global_cap {
                 truncated = true;
                 break;
             }
             matches.push(m);
+            added_from_file = true;
+        }
+        if added_from_file {
+            matched_files.push(path);
         }
         if truncated {
             break;

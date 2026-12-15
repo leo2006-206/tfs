@@ -90,6 +90,11 @@ fn scan_json_object(line: &[u8]) -> Option<(JsonStyle, Vec<(&[u8], &[u8])>)> {
             return None;
         }
         let key_raw = &line[k_start..i];
+        // M15: Route lines with JSON-escaped keys (e.g. `\"`, `\uXXXX`) to the verbatim fallback
+        // lane so `key_names` never exposes raw escape sequences while keeping strict roundtrip exact.
+        if memchr::memchr(b'\\', key_raw).is_some() {
+            return None;
+        }
         i += 1; // past closing '"'
 
         // Expect ":" or ": "

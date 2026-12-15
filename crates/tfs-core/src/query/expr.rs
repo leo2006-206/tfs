@@ -7,6 +7,7 @@ use crate::error::{Result, TfsError};
 #[derive(Debug, Clone, PartialEq)]
 pub enum Literal {
     Str(String),
+    Int(i64),
     Num(f64),
     Bool(bool),
     Null,
@@ -121,6 +122,7 @@ impl Expr {
 pub enum FieldVal<'a> {
     Null,
     Bool(bool),
+    Int(i64),
     Num(f64),
     Str(&'a str),
     OwnedStr(String),
@@ -135,11 +137,21 @@ impl<'a> FieldVal<'a> {
         }
     }
 
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::Int(i) => Some(*i),
+            Self::Str(s) => s.trim().parse::<i64>().ok(),
+            Self::OwnedStr(s) => s.trim().parse::<i64>().ok(),
+            _ => None,
+        }
+    }
+
     pub fn as_num(&self) -> Option<f64> {
         match self {
-            Self::Num(n) => Some(*n),
-            Self::Str(s) => s.trim().parse::<f64>().ok(),
-            Self::OwnedStr(s) => s.trim().parse::<f64>().ok(),
+            Self::Int(i) => Some(*i as f64),
+            Self::Num(n) if n.is_finite() => Some(*n),
+            Self::Str(s) => s.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
+            Self::OwnedStr(s) => s.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
             _ => None,
         }
     }
@@ -159,7 +171,13 @@ impl<'a> FieldVal<'a> {
         match v {
             serde_json::Value::Null => Self::Null,
             serde_json::Value::Bool(b) => Self::Bool(*b),
-            serde_json::Value::Number(n) => Self::Num(n.as_f64().unwrap_or(f64::NAN)),
+            serde_json::Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    Self::Int(i)
+                } else {
+                    Self::Num(n.as_f64().unwrap_or(f64::NAN))
+                }
+            }
             serde_json::Value::String(s) => Self::Str(s.as_str()),
             other => Self::OwnedStr(other.to_string()),
         }
@@ -203,8 +221,33 @@ fn eval_cmp(val: Option<FieldVal<'_>>, op: CmpOp, lit: &Literal, re: Option<&Reg
         (CmpOp::Eq, Literal::Bool(b)) => val.as_bool() == Some(*b),
         (CmpOp::Ne, Literal::Bool(b)) => val.as_bool() != Some(*b),
 
-        (CmpOp::Eq, Literal::Num(rhs)) => val.as_num().is_some_and(|lhs| (lhs - rhs).abs() < 1e-12),
-        (CmpOp::Ne, Literal::Num(rhs)) => val.as_num().map_or(true, |lhs| (lhs - rhs).abs() >= 1e-12),
+        (CmpOp::Eq, Literal::Int(rhs)) => match val.as_i64() {
+            Some(lhs) => lhs == *rhs,
+            None => val.as_num().is_some_and(|lhs| lhs == (*rhs as f64)),
+        },
+        (CmpOp::Ne, Literal::Int(rhs)) => match val.as_i64() {
+            Some(lhs) => lhs != *rhs,
+            None => val.as_num().map_or(true, |lhs| lhs != (*rhs as f64)),
+        },
+        (CmpOp::Lt, Literal::Int(rhs)) => match val.as_i64() {
+            Some(lhs) => lhs < *rhs,
+            None => val.as_num().is_some_and(|lhs| lhs < (*rhs as f64)),
+        },
+        (CmpOp::Le, Literal::Int(rhs)) => match val.as_i64() {
+            Some(lhs) => lhs <= *rhs,
+            None => val.as_num().is_some_and(|lhs| lhs <= (*rhs as f64)),
+        },
+        (CmpOp::Gt, Literal::Int(rhs)) => match val.as_i64() {
+            Some(lhs) => lhs > *rhs,
+            None => val.as_num().is_some_and(|lhs| lhs > (*rhs as f64)),
+        },
+        (CmpOp::Ge, Literal::Int(rhs)) => match val.as_i64() {
+            Some(lhs) => lhs >= *rhs,
+            None => val.as_num().is_some_and(|lhs| lhs >= (*rhs as f64)),
+        },
+
+        (CmpOp::Eq, Literal::Num(rhs)) => val.as_num().is_some_and(|lhs| lhs == *rhs),
+        (CmpOp::Ne, Literal::Num(rhs)) => val.as_num().map_or(true, |lhs| lhs != *rhs),
         (CmpOp::Lt, Literal::Num(rhs)) => val.as_num().is_some_and(|lhs| lhs < *rhs),
         (CmpOp::Le, Literal::Num(rhs)) => val.as_num().is_some_and(|lhs| lhs <= *rhs),
         (CmpOp::Gt, Literal::Num(rhs)) => val.as_num().is_some_and(|lhs| lhs > *rhs),
@@ -238,6 +281,7 @@ fn val_to_cmp_str(v: &FieldVal<'_>) -> Option<String> {
     match v {
         FieldVal::Str(s) => Some((*s).to_string()),
         FieldVal::OwnedStr(s) => Some(s.clone()),
+        FieldVal::Int(i) => Some(i.to_string()),
         FieldVal::Num(n) => Some(n.to_string()),
         FieldVal::Bool(b) => Some(b.to_string()),
         FieldVal::Null => None,
@@ -255,6 +299,7 @@ enum Tok {
     Ident(String),
     QuotedIdent(String),
     Str(String),
+    Int(i64),
     Num(f64),
     Bool(bool),
     Null,
@@ -373,21 +418,50 @@ fn tokenize(s: &str) -> Result<Vec<Tok>> {
                 i += 1;
             }
             _ => {
-                // Number (optional leading '-' followed by digit)
+                // Number (optional leading '-' followed by digits, optional fractional part & exponent)
                 if b.is_ascii_digit()
                     || (b == b'-' && i + 1 < n && bytes[i + 1].is_ascii_digit())
                 {
                     let start = i;
+                    let mut is_float = false;
                     if b == b'-' {
                         i += 1;
                     }
-                    while i < n && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                    while i < n && bytes[i].is_ascii_digit() {
                         i += 1;
                     }
+                    if i < n && bytes[i] == b'.' {
+                        is_float = true;
+                        i += 1;
+                        while i < n && bytes[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                    }
+                    if i < n && (bytes[i] == b'e' || bytes[i] == b'E') {
+                        let mut j = i + 1;
+                        if j < n && (bytes[j] == b'+' || bytes[j] == b'-') {
+                            j += 1;
+                        }
+                        if j < n && bytes[j].is_ascii_digit() {
+                            is_float = true;
+                            i = j;
+                            while i < n && bytes[i].is_ascii_digit() {
+                                i += 1;
+                            }
+                        }
+                    }
                     let raw = &s[start..i];
+                    if !is_float {
+                        if let Ok(iv) = raw.parse::<i64>() {
+                            out.push(Tok::Int(iv));
+                            continue;
+                        }
+                    }
                     let num = raw
                         .parse::<f64>()
-                        .map_err(|_| TfsError::Query(format!("invalid number '{raw}'")))?;
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .ok_or_else(|| TfsError::Query(format!("invalid number '{raw}'")))?;
                     out.push(Tok::Num(num));
                 } else {
                     // Identifier / keyword (allows dotted paths like `attrs.http.status` and `-`, `_`, `^`)
@@ -532,10 +606,15 @@ impl<'a> Parser<'a> {
         };
         let lit = match self.next() {
             Some(Tok::Str(s)) => Literal::Str(s),
+            Some(Tok::Int(i)) => Literal::Int(i),
             Some(Tok::Num(n)) => Literal::Num(n),
             Some(Tok::Bool(b)) => Literal::Bool(b),
             Some(Tok::Null) => Literal::Null,
-            Some(Tok::Ident(s)) => Literal::Str(s),
+            Some(Tok::Ident(s)) => {
+                return Err(TfsError::Query(format!(
+                    "expected literal value (quote strings like '{s}'), got bare identifier '{s}'"
+                )));
+            }
             other => {
                 return Err(TfsError::Query(format!(
                     "expected literal value, got {:?}",

@@ -65,6 +65,10 @@ impl BlockCache {
 /// Read-only handle to a `.tfs` v1 archive with O(1) catalog load and bounded block cache.
 pub struct Archive {
     path: PathBuf,
+    #[cfg(unix)]
+    file: File,
+    #[cfg(not(unix))]
+    file: Mutex<File>,
     archive_size: u64,
     catalog: Catalog,
     path_index: HashMap<String, usize>,
@@ -180,6 +184,10 @@ impl Archive {
 
         Ok(Self {
             path,
+            #[cfg(unix)]
+            file: f,
+            #[cfg(not(unix))]
+            file: Mutex::new(f),
             archive_size,
             catalog,
             path_index,
@@ -187,6 +195,21 @@ impl Archive {
             dicts_cache: RwLock::new(HashMap::new()),
             block_cache: Mutex::new(BlockCache::new(DEFAULT_CACHE_MAX_BYTES)),
         })
+    }
+
+    #[cfg(unix)]
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        self.file.read_exact_at(buf, offset)?;
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let mut f = self.file.lock().unwrap();
+        f.seek(SeekFrom::Start(offset))?;
+        f.read_exact(buf)?;
+        Ok(())
     }
 
     pub fn path(&self) -> &Path {
@@ -262,13 +285,11 @@ impl Archive {
                 "dict {dict_id} range exceeds archive bounds or safety limit"
             )));
         }
-        let mut f = File::open(&self.path)?;
-        f.seek(SeekFrom::Start(desc.offset))?;
         let mut buf = Vec::new();
         buf.try_reserve_exact(desc.len as usize)
             .map_err(|_| TfsError::InvalidFormat("dict allocation failed".into()))?;
         buf.resize(desc.len as usize, 0);
-        f.read_exact(&mut buf)?;
+        self.read_exact_at(desc.offset, &mut buf)?;
         let crc = crc32fast::hash(&buf);
         if crc != desc.crc32 {
             return Err(TfsError::Integrity(format!(
@@ -312,13 +333,11 @@ impl Archive {
         let raw_len = usize::try_from(desc.raw_len)
             .map_err(|_| TfsError::InvalidFormat("block raw_len exceeds usize".into()))?;
 
-        let mut f = File::open(&self.path)?;
-        f.seek(SeekFrom::Start(desc.offset))?;
         let mut comp = Vec::new();
         comp.try_reserve_exact(comp_len)
             .map_err(|_| TfsError::InvalidFormat("block buffer allocation failed".into()))?;
         comp.resize(comp_len, 0);
-        f.read_exact(&mut comp)?;
+        self.read_exact_at(desc.offset, &mut comp)?;
 
         let crc = crc32fast::hash(&comp);
         if crc != desc.crc32 {

@@ -6,7 +6,7 @@ use crate::container::{Archive, TransformKind};
 use crate::error::{Result, TfsError};
 use crate::sniff::DetectedKind;
 use crate::transform::jsonl::parse_jsonl_meta;
-use crate::transform::tabular::parse_tabular_meta;
+use crate::transform::tabular::{parse_tabular_meta, strip_comment_preamble, unquote_csv_header};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "format", rename_all = "snake_case")]
@@ -56,10 +56,12 @@ pub fn inspect_schema(arc: &Archive, entry_idx: usize) -> Result<EntrySchema> {
             if c.transform == TransformKind::Tabular {
                 if let Some(mb) = c.transform_meta.as_deref() {
                     if let Ok(m) = parse_tabular_meta(mb) {
-                        total_rows += m.num_rows as u64;
-                        if m.has_header {
-                            total_rows = total_rows.saturating_sub(1);
-                        }
+                        // M15: Exclude header and ragged rows to match queryable row count
+                        let queryable = m
+                            .num_rows
+                            .saturating_sub(usize::from(m.has_header))
+                            .saturating_sub(m.ragged_rows.len());
+                        total_rows += queryable as u64;
                     }
                 }
             } else {
@@ -88,6 +90,7 @@ pub fn inspect_schema(arc: &Archive, entry_idx: usize) -> Result<EntrySchema> {
     if first_jsonl.is_some() {
         let mut key_set = BTreeSet::new();
         let mut shape_set: BTreeMap<Vec<String>, ()> = BTreeMap::new();
+        let mut metadata_only = true;
         for c in chunks {
             if c.transform == TransformKind::Jsonl {
                 if let Some(mb) = c.transform_meta.as_deref() {
@@ -105,6 +108,22 @@ pub fn inspect_schema(arc: &Archive, entry_idx: usize) -> Result<EntrySchema> {
                         }
                     }
                 }
+            } else {
+                // M15: Include keys/shapes from mixed Raw continuation chunks too
+                metadata_only = false;
+                if let Ok(raw) = arc.read_chunk_bytes(c) {
+                    let sample = &raw[..raw.len().min(64 * 1024)];
+                    for line in String::from_utf8_lossy(sample).lines().take(200) {
+                        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str(line) {
+                            let mut shape = Vec::with_capacity(map.len());
+                            for k in map.keys() {
+                                key_set.insert(k.clone());
+                                shape.push(k.clone());
+                            }
+                            shape_set.insert(shape, ());
+                        }
+                    }
+                }
             }
         }
         return Ok(EntrySchema::Jsonl {
@@ -113,7 +132,7 @@ pub fn inspect_schema(arc: &Archive, entry_idx: usize) -> Result<EntrySchema> {
             schema_shapes: shape_set.into_keys().collect(),
             line_count: entry.line_count,
             transform: "jsonl".to_string(),
-            from_metadata_only: true,
+            from_metadata_only: metadata_only,
         });
     }
 
@@ -126,6 +145,9 @@ pub fn inspect_schema(arc: &Archive, entry_idx: usize) -> Result<EntrySchema> {
             match entry.kind {
                 DetectedKind::Tabular => {
                     let (delim, cols) = sniff_raw_csv_header(sample)?;
+                    // M15: Subtract comment preamble lines + header line from raw CSV row_count
+                    let (preamble, _) = strip_comment_preamble(&raw);
+                    let preamble_lines = crate::container::count_logical_lines(preamble);
                     Ok(EntrySchema::Tabular {
                         path: entry.path.clone(),
                         delimiter: if delim == b'\t' {
@@ -134,7 +156,9 @@ pub fn inspect_schema(arc: &Archive, entry_idx: usize) -> Result<EntrySchema> {
                             (delim as char).to_string()
                         },
                         columns: cols,
-                        row_count: entry.line_count.map(|l| l.saturating_sub(1)),
+                        row_count: entry
+                            .line_count
+                            .map(|l| l.saturating_sub(preamble_lines).saturating_sub(1)),
                         transform: first.transform.as_str().to_string(),
                         from_metadata_only: false,
                     })
@@ -183,11 +207,7 @@ pub(crate) fn sniff_raw_csv_header(sample: &[u8]) -> Result<(u8, Vec<String>)> {
     let delim = if tab_cnt > comma_cnt { b'\t' } else { b',' };
     let cols = parse_csv_line_simple(header_line.as_bytes(), delim)
         .into_iter()
-        .map(|f| {
-            String::from_utf8_lossy(f)
-                .trim_matches('"')
-                .to_string()
-        })
+        .map(unquote_csv_header)
         .collect();
     Ok((delim, cols))
 }

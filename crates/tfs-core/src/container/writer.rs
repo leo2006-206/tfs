@@ -254,8 +254,14 @@ fn collect_inputs(inputs: &[PathBuf], output_canon: Option<&Path>) -> Result<Vec
                 .ok_or_else(|| {
                     TfsError::InvalidFormat(format!("invalid file path: {}", input.display()))
                 })?
-                .to_string_lossy()
-                .into_owned();
+                .to_str()
+                .ok_or_else(|| {
+                    TfsError::InvalidFormat(format!(
+                        "non-UTF-8 file path is not supported: {}",
+                        input.display()
+                    ))
+                })?
+                .to_string();
             if seen_paths.insert(name.clone(), ()).is_some() {
                 return Err(TfsError::InvalidFormat(format!(
                     "duplicate archive path: {name}"
@@ -270,13 +276,19 @@ fn collect_inputs(inputs: &[PathBuf], output_canon: Option<&Path>) -> Result<Vec
             });
         } else if meta.is_dir() {
             let dir_prefix = if multi {
-                Some(
-                    input
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned(),
-                )
+                match input.file_name() {
+                    Some(n) => Some(
+                        n.to_str()
+                            .ok_or_else(|| {
+                                TfsError::InvalidFormat(format!(
+                                    "non-UTF-8 directory name is not supported: {}",
+                                    input.display()
+                                ))
+                            })?
+                            .to_string(),
+                    ),
+                    None => None,
+                }
             } else {
                 None
             };
@@ -297,7 +309,7 @@ fn collect_inputs(inputs: &[PathBuf], output_canon: Option<&Path>) -> Result<Vec
                     .path()
                     .strip_prefix(input)
                     .map_err(|e| TfsError::InvalidFormat(e.to_string()))?;
-                let rel_norm = normalize_rel_path(rel);
+                let rel_norm = normalize_rel_path(rel)?;
                 let archive_path = match &dir_prefix {
                     Some(pref) if !pref.is_empty() => format!("{pref}/{rel_norm}"),
                     _ => rel_norm,
@@ -334,11 +346,41 @@ fn collect_inputs(inputs: &[PathBuf], output_canon: Option<&Path>) -> Result<Vec
     Ok(items)
 }
 
-fn normalize_rel_path(rel: &Path) -> String {
-    rel.components()
-        .map(|c| c.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
+fn normalize_rel_path(rel: &Path) -> Result<String> {
+    let mut parts = Vec::new();
+    for c in rel.components() {
+        let s = c.as_os_str().to_str().ok_or_else(|| {
+            TfsError::InvalidFormat(format!(
+                "non-UTF-8 path component is not supported: {}",
+                rel.display()
+            ))
+        })?;
+        parts.push(s);
+    }
+    Ok(parts.join("/"))
+}
+
+/// Re-read an uncached source file while verifying size & SHA-256 against the Step 1 snapshot (`M8`).
+fn read_verified_source(entry: &PreparedEntry) -> Result<Vec<u8>> {
+    let data = fs::read(&entry.source_path)?;
+    if data.len() as u64 != entry.raw_size {
+        return Err(TfsError::Io(std::io::Error::other(format!(
+            "source file '{}' changed size during pack (was {} B, now {} B)",
+            entry.source_path.display(),
+            entry.raw_size,
+            data.len()
+        ))));
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(&data);
+    let got: [u8; 32] = hasher.finalize().into();
+    if got != entry.sha256 {
+        return Err(TfsError::Io(std::io::Error::other(format!(
+            "source file '{}' was modified concurrently during pack",
+            entry.source_path.display()
+        ))));
+    }
+    Ok(data)
 }
 
 fn extract_mtime(meta: &fs::Metadata) -> i64 {
@@ -530,8 +572,9 @@ pub fn pack_paths(
     let scanned: Vec<Result<(InputItem, [u8; 32], DetectedKind, Option<u64>, Option<Vec<u8>>)>> =
         items
             .into_par_iter()
-            .map(|item| {
+            .map(|mut item| {
                 let data = fs::read(&item.source_path)?;
+                item.raw_size = data.len() as u64;
                 let mut hasher = Sha256::new();
                 hasher.update(&data);
                 let sha256: [u8; 32] = hasher.finalize().into();
@@ -608,7 +651,7 @@ pub fn pack_paths(
     for idx in large_indices {
         let data = match prepared[idx].cached_bytes.take() {
             Some(b) => b,
-            None => fs::read(&prepared[idx].source_path)?,
+            None => read_verified_source(&prepared[idx])?,
         };
         let kind = prepared[idx].kind;
         let is_text = kind.is_text();
@@ -730,7 +773,7 @@ pub fn pack_paths(
         for idx in indices {
             let data = match prepared[idx].cached_bytes.take() {
                 Some(b) => b,
-                None => fs::read(&prepared[idx].source_path)?,
+                None => read_verified_source(&prepared[idx])?,
             };
             if !cur_buf.is_empty() && cur_buf.len() + data.len() > opts.solid_block_size {
                 cluster_jobs.push(SolidBlockJob {

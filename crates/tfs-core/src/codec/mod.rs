@@ -169,6 +169,12 @@ impl ByteCodec for ZstdCodec {
 
     fn compress(&self, input: &[u8], opts: &CodecOptions) -> Result<Vec<u8>> {
         let level = opts.level.unwrap_or(3);
+        if !(-131_072..=22).contains(&level) {
+            return Err(TfsError::Codec {
+                codec: self.id().to_string(),
+                message: format!("zstd compression level must be in -131072..=22, got {level}"),
+            });
+        }
         zstd::bulk::compress(input, level).map_err(|e| TfsError::Codec {
             codec: self.id().to_string(),
             message: e.to_string(),
@@ -203,6 +209,12 @@ impl ByteCodec for ZstdCodec {
         opts: &CodecOptions,
     ) -> Result<Vec<u8>> {
         let level = opts.level.unwrap_or(3);
+        if !(-131_072..=22).contains(&level) {
+            return Err(TfsError::Codec {
+                codec: self.id().to_string(),
+                message: format!("zstd compression level must be in -131072..=22, got {level}"),
+            });
+        }
         let mut comp = zstd::bulk::Compressor::with_dictionary(level, dict).map_err(|e| {
             TfsError::Codec {
                 codec: self.id().to_string(),
@@ -265,8 +277,14 @@ impl ByteCodec for XzCodec {
     }
 
     fn compress(&self, input: &[u8], opts: &CodecOptions) -> Result<Vec<u8>> {
-        let level = opts.level.unwrap_or(6).clamp(0, 9) as u32;
-        let mut enc = xz2::write::XzEncoder::new(Vec::new(), level);
+        let level = opts.level.unwrap_or(6);
+        if !(0..=9).contains(&level) {
+            return Err(TfsError::Codec {
+                codec: self.id().to_string(),
+                message: format!("xz compression level must be in 0..=9, got {level}"),
+            });
+        }
+        let mut enc = xz2::write::XzEncoder::new(Vec::new(), level as u32);
         enc.write_all(input).map_err(|e| TfsError::Codec {
             codec: self.id().to_string(),
             message: e.to_string(),

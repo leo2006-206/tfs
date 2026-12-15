@@ -12,9 +12,9 @@
 |---|---|---:|---:|---:|
 | **Critical** | C1–C9 | 9 | 0 | 9 |
 | **High** | H1–H14 | 14 | 0 | 14 |
-| **Medium** | M1–M15 | 15 | 13 | 2 |
+| **Medium** | M1–M15 | 15 | 0 | 15 |
 | **Low / UX & Docs** | U1–U10 | 10 | 10 | 0 |
-| **Total** | | **48** | **23** | **25** |
+| **Total** | | **48** | **10** | **38** |
 
 ---
 
@@ -143,21 +143,21 @@
 
 ## Medium (M1–M15)
 
-- [ ] **M1. Binary file inconsistency in `wc` vs `wc --fast`, and `head`/`tail`/`slice` returning empty** (`writer.rs:525-529`, `ops/mod.rs:317-324,360-375,414-425`)
-- [ ] **M2. `grep_archive` reports `truncated: false` even when `--max-matches` truncated results** (`ops/mod.rs:974-1044`)
-- [ ] **M3. `grep -C` duplicates overlapping context lines, omits `--` separators, and drops context across chunk boundaries** (`ops/mod.rs:911-945`, `tfs-cli/src/main.rs:867-895`)
-- [ ] **M4. Global `--max-bytes` ignored by most commands, emits invalid JSON, exceeds cap by 1 byte, and splits UTF-8 codepoints** (`tfs-cli/src/main.rs:407-449`)
-- [ ] **M5. `parse_target` breaks on paths containing `.tfs:` and non-`.tfs` archives with colons in member names** (`tfs-cli/src/main.rs:352-368`)
-- [ ] **M6. Query expression parser/evaluator quirks** (RHS ident -> string literal, no scientific notation `1e2`, `1e-12` epsilon / `>2^53` precision loss, `"NaN"` `!=` false, nonexistent columns silently returning `null`/0 rows, empty vs `""`, undocumented `~`/`=`) (`query/expr.rs:123-216,364,485`)
+- [x] **M1. Binary file inconsistency in `wc` vs `wc --fast`, and `head`/`tail`/`slice` returning empty** (`writer.rs:525-529`, `ops/mod.rs:317-324,360-375,414-425`)
+- [x] **M2. `grep_archive` reports `truncated: false` even when `--max-matches` truncated results** (`ops/mod.rs:974-1044`)
+- [x] **M3. `grep -C` duplicates overlapping context lines, omits `--` separators, and drops context across chunk boundaries** (`ops/mod.rs:911-945`, `tfs-cli/src/main.rs:867-895`)
+- [x] **M4. Global `--max-bytes` ignored by most commands, emits invalid JSON, exceeds cap by 1 byte, and splits UTF-8 codepoints** (`tfs-cli/src/main.rs:407-449`)
+- [x] **M5. `parse_target` breaks on paths containing `.tfs:` and non-`.tfs` archives with colons in member names** (`tfs-cli/src/main.rs:352-368`)
+- [x] **M6. Query expression parser/evaluator quirks** (RHS ident -> string literal, no scientific notation `1e2`, `1e-12` epsilon / `>2^53` precision loss, `"NaN"` `!=` false, nonexistent columns silently returning `null`/0 rows, empty vs `""`, undocumented `~`/`=`) (`query/expr.rs:123-216,364,485`)
 - [x] **M7. Python binding exception types, lifecycle & `read_text()`** (`TfsError::Io` -> `RuntimeError` instead of `OSError`, CLI syntax in errors, no-op `__exit__`/no `close()`, lossy `read_text()`, `pack([], out)` empty archive, `member` ignoring `globs`) (`tfs-py/src/lib.rs:25-31,284-303,380-390`)
-- [ ] **M8. Packing symlink handling, double/triple-read TOCTOU, repeated `File::open` on read, lossy non-UTF-8 paths** (`writer.rs:159-218,426,503,633`, `reader.rs:216`)
-- [ ] **M9. Integer overflow on `block_size_kib * 1024` & `chunk_size_kib * 1024`, silent `0` clamping** (`tfs-cli/src/main.rs:528-529`, `tfs-py/src/lib.rs:235-236`)
-- [ ] **M10. Negative compression levels (`--level -1`) rejected by clap & unvalidated per-codec ranges** (`tfs-cli/src/main.rs:126-127`)
-- [ ] **M11. `tfs grep -i -F` uses ASCII-only lowercasing (misses Unicode case-insensitive matches)** (`ops/mod.rs:479-480,498-501`)
-- [ ] **M12. `tfs grep -l` ignores `--max-matches`, and `grep -m 0` scans entire archive / returns 1 match in direct path** (`ops/mod.rs:712-738,1029-1032`)
-- [ ] **M13. `tfs grep` binary-entry inconsistency (skips binary on archive target, searches on explicit `:member`)** (`ops/mod.rs:955-970`)
+- [x] **M8. Packing symlink handling, double/triple-read TOCTOU, repeated `File::open` on read, lossy non-UTF-8 paths** (`writer.rs:159-218,426,503,633`, `reader.rs:216`)
+- [x] **M9. Integer overflow on `block_size_kib * 1024` & `chunk_size_kib * 1024`, silent `0` clamping** (`tfs-cli/src/main.rs:528-529`, `tfs-py/src/lib.rs:235-236`)
+- [x] **M10. Negative compression levels (`--level -1`) rejected by clap & unvalidated per-codec ranges** (`tfs-cli/src/main.rs:126-127`)
+- [x] **M11. `tfs grep -i -F` uses ASCII-only lowercasing (misses Unicode case-insensitive matches)** (`ops/mod.rs:479-480,498-501`)
+- [x] **M12. `tfs grep -l` ignores `--max-matches`, and `grep -m 0` scans entire archive / returns 1 match in direct path** (`ops/mod.rs:712-738,1029-1032`)
+- [x] **M13. `tfs grep` binary-entry inconsistency (skips binary on archive target, searches on explicit `:member`)** (`ops/mod.rs:955-970`)
 - [x] **M14. `tfs-py` swallows `KeyboardInterrupt`/`SystemExit` in custom codecs + API edge cases** (`list(glob)` single str, `select=[]` == all cols, `pack` iterable support, `bytes` vs `list[int]` codec output, `unregister_codec` & GIL-safe `Drop`) (`tfs-py/src/lib.rs:110-164,330-351,525-541`)
-- [ ] **M15. `schema` & `query` output bugs** (raw CSV comment preamble overcount, ragged-row count mismatch, mixed JSONL+Raw schema, `--format jsonl` key reordering, `column_pruned` when 1 block, CSV header `trim_matches('"')`, JSONL raw escaped keys) (`query/schema.rs:78-149,174`, `tfs-cli/src/main.rs:997-1006`, `query/engine.rs:175`, `tabular.rs:402`, `jsonl.rs:92,332`)
+- [x] **M15. `schema` & `query` output bugs** (raw CSV comment preamble overcount, ragged-row count mismatch, mixed JSONL+Raw schema, `--format jsonl` key reordering, `column_pruned` when 1 block, CSV header `trim_matches('"')`, JSONL raw escaped keys) (`query/schema.rs:78-149,174`, `tfs-cli/src/main.rs:997-1006`, `query/engine.rs:175`, `tabular.rs:402`, `jsonl.rs:92,332`)
 
 ---
 
