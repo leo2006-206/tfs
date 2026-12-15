@@ -4,6 +4,7 @@
 /bench/datasets/
 /bench/results/*.tfs
 /bench/results/tmp/
+/eval_runs/
 __pycache__/
 *.pyc
 .venv/
