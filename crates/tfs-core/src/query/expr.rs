@@ -47,7 +47,11 @@ impl Expr {
         if tokens.is_empty() {
             return Err(TfsError::Query("empty filter expression".into()));
         }
-        let mut p = Parser { tokens: &tokens, pos: 0 };
+        let mut p = Parser {
+            tokens: &tokens,
+            pos: 0,
+            depth: 0,
+        };
         let expr = p.parse_or()?;
         if p.pos < p.tokens.len() {
             return Err(TfsError::Query(format!(
@@ -405,12 +409,29 @@ fn tokenize(s: &str) -> Result<Vec<Tok>> {
     Ok(out)
 }
 
+const MAX_EXPR_DEPTH: usize = 128;
+
 struct Parser<'a> {
     tokens: &'a [Tok],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
+    fn enter(&mut self) -> Result<()> {
+        if self.depth >= MAX_EXPR_DEPTH {
+            return Err(TfsError::Query(format!(
+                "expression nesting exceeds maximum depth ({MAX_EXPR_DEPTH})"
+            )));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
     fn peek(&self) -> Option<&Tok> {
         self.tokens.get(self.pos)
     }
@@ -422,40 +443,55 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_or(&mut self) -> Result<Expr> {
-        let mut left = self.parse_and()?;
-        while matches!(self.peek(), Some(Tok::Or)) {
-            self.next();
-            let right = self.parse_and()?;
-            left = Expr::Or(Box::new(left), Box::new(right));
-        }
-        Ok(left)
+        self.enter()?;
+        let res = (|| {
+            let mut left = self.parse_and()?;
+            while matches!(self.peek(), Some(Tok::Or)) {
+                self.next();
+                let right = self.parse_and()?;
+                left = Expr::Or(Box::new(left), Box::new(right));
+            }
+            Ok(left)
+        })();
+        self.leave();
+        res
     }
 
     fn parse_and(&mut self) -> Result<Expr> {
-        let mut left = self.parse_unary()?;
-        while matches!(self.peek(), Some(Tok::And)) {
-            self.next();
-            let right = self.parse_unary()?;
-            left = Expr::And(Box::new(left), Box::new(right));
-        }
-        Ok(left)
+        self.enter()?;
+        let res = (|| {
+            let mut left = self.parse_unary()?;
+            while matches!(self.peek(), Some(Tok::And)) {
+                self.next();
+                let right = self.parse_unary()?;
+                left = Expr::And(Box::new(left), Box::new(right));
+            }
+            Ok(left)
+        })();
+        self.leave();
+        res
     }
 
     fn parse_unary(&mut self) -> Result<Expr> {
-        if matches!(self.peek(), Some(Tok::Not)) {
-            self.next();
-            let inner = self.parse_unary()?;
-            return Ok(Expr::Not(Box::new(inner)));
-        }
-        if matches!(self.peek(), Some(Tok::LParen)) {
-            self.next();
-            let inner = self.parse_or()?;
-            if !matches!(self.next(), Some(Tok::RParen)) {
-                return Err(TfsError::Query("missing closing ')'".into()));
+        self.enter()?;
+        let res = (|| {
+            if matches!(self.peek(), Some(Tok::Not)) {
+                self.next();
+                let inner = self.parse_unary()?;
+                return Ok(Expr::Not(Box::new(inner)));
             }
-            return Ok(inner);
-        }
-        self.parse_cmp()
+            if matches!(self.peek(), Some(Tok::LParen)) {
+                self.next();
+                let inner = self.parse_or()?;
+                if !matches!(self.next(), Some(Tok::RParen)) {
+                    return Err(TfsError::Query("missing closing ')'".into()));
+                }
+                return Ok(inner);
+            }
+            self.parse_cmp()
+        })();
+        self.leave();
+        res
     }
 
     fn parse_cmp(&mut self) -> Result<Expr> {

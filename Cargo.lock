@@ -556,9 +556,12 @@ name = "tfs-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ciborium",
  "clap",
+ "crc32fast",
  "serde_json",
  "tfs-core",
+ "xz2",
 ]
 
 [[package]]

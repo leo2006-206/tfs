@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::container::RoundtripMode;
 use crate::error::{Result, TfsError};
-use crate::transform::col_enc::{decode_column, encode_column, read_varint, write_varint};
+use crate::transform::col_enc::{encode_column, read_varint, write_varint};
 use crate::transform::tabular::Eol;
 use crate::transform::EncodedTransform;
 
@@ -119,6 +119,10 @@ fn scan_json_object(line: &[u8]) -> Option<(JsonStyle, Vec<(&[u8], &[u8])>)> {
         let v_end = skip_json_value(line, i, n - 1)?;
         let val_raw = &line[v_start..v_end];
         pairs.push((key_raw, val_raw));
+        if pairs.len() > 256 {
+            // Exceeds per-chunk key cap; bail early before O(K^2) duplicate-key check (H14)
+            return None;
+        }
         i = v_end;
 
         if i == n - 1 {
@@ -261,10 +265,20 @@ fn encode_u32_stream(vals: &[u32]) -> Vec<u8> {
 
 fn decode_u32_stream(buf: &[u8]) -> Result<Vec<u32>> {
     let mut pos = 0usize;
-    let n = read_varint(buf, &mut pos)? as usize;
-    let mut out = Vec::with_capacity(n);
+    let n_u64 = read_varint(buf, &mut pos)?;
+    let n = usize::try_from(n_u64)
+        .map_err(|_| TfsError::InvalidFormat("u32 stream length exceeds usize".into()))?;
+    if n > buf.len().saturating_sub(pos) || n > crate::transform::col_enc::MAX_COL_ROWS {
+        return Err(TfsError::InvalidFormat("truncated or oversized u32 stream".into()));
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(n)
+        .map_err(|_| TfsError::InvalidFormat("u32 stream allocation failed".into()))?;
     for _ in 0..n {
-        out.push(read_varint(buf, &mut pos)? as u32);
+        let v = read_varint(buf, &mut pos)?;
+        let v32 = u32::try_from(v)
+            .map_err(|_| TfsError::InvalidFormat("u32 stream element exceeds u32".into()))?;
+        out.push(v32);
     }
     Ok(out)
 }
@@ -323,20 +337,19 @@ pub fn encode_jsonl(data: &[u8], mode: RoundtripMode) -> Result<Option<EncodedTr
             non_default_eols.push((idx, eol));
         }
         if let Some((style, pairs)) = scan_json_object(line) {
+            // Validate UTF-8 for all keys BEFORE mutating key_map/key_cols (C5)
+            if pairs.iter().any(|&(k_raw, _)| std::str::from_utf8(k_raw).is_err()) {
+                schema_ids.push(0);
+                fallback_lines.push(line);
+                continue;
+            }
             let mut k_ids = Vec::with_capacity(pairs.len());
             for &(k_raw, v_raw) in &pairs {
                 let kid = match key_map.get(k_raw) {
                     Some(&id) => id,
                     None => {
                         let id = key_names.len() as u32;
-                        let k_str = match std::str::from_utf8(k_raw) {
-                            Ok(s) => s.to_string(),
-                            Err(_) => {
-                                // Non-UTF8 key -> abort to fallback
-                                k_ids.clear();
-                                break;
-                            }
-                        };
+                        let k_str = std::str::from_utf8(k_raw).unwrap().to_string();
                         key_map.insert(k_raw, id);
                         key_names.push(k_str);
                         key_cols.push(Vec::new());
@@ -345,11 +358,6 @@ pub fn encode_jsonl(data: &[u8], mode: RoundtripMode) -> Result<Option<EncodedTr
                 };
                 k_ids.push(kid);
                 key_cols[kid as usize].push(v_raw);
-            }
-            if !pairs.is_empty() && k_ids.len() != pairs.len() {
-                schema_ids.push(0);
-                fallback_lines.push(line);
-                continue;
             }
             let sid = match schema_map.get(&(k_ids.clone(), style)) {
                 Some(&id) => id,
@@ -410,6 +418,14 @@ pub fn encode_jsonl(data: &[u8], mode: RoundtripMode) -> Result<Option<EncodedTr
 }
 
 pub fn decode_jsonl(meta_cbor: &[u8], streams: &[(&str, &[u8])]) -> Result<Vec<u8>> {
+    decode_jsonl_bounded(meta_cbor, streams, crate::transform::col_enc::MAX_COL_DATA_BYTES)
+}
+
+pub fn decode_jsonl_bounded(
+    meta_cbor: &[u8],
+    streams: &[(&str, &[u8])],
+    max_out_bytes: usize,
+) -> Result<Vec<u8>> {
     let meta: JsonlMeta = ciborium::from_reader(meta_cbor)
         .map_err(|e| TfsError::InvalidFormat(format!("jsonl meta decode failed: {e}")))?;
 
@@ -422,13 +438,19 @@ pub fn decode_jsonl(meta_cbor: &[u8], streams: &[(&str, &[u8])]) -> Result<Vec<u
         if *role == "schema_ids" {
             schema_ids = decode_u32_stream(buf)?;
         } else if *role == "fallback" {
-            fallback = Some(decode_column(buf)?);
+            fallback = Some(crate::transform::col_enc::decode_column_bounded(
+                buf,
+                max_out_bytes,
+            )?);
         } else if let Some(rest) = role.strip_prefix("key:") {
             let idx: usize = rest
                 .parse()
                 .map_err(|_| TfsError::InvalidFormat(format!("bad jsonl stream role: {role}")))?;
             if idx < key_cols.len() {
-                key_cols[idx] = Some(decode_column(buf)?);
+                key_cols[idx] = Some(crate::transform::col_enc::decode_column_bounded(
+                    buf,
+                    max_out_bytes,
+                )?);
             }
         }
     }
@@ -440,7 +462,12 @@ pub fn decode_jsonl(meta_cbor: &[u8], streams: &[(&str, &[u8])]) -> Result<Vec<u
     let mut key_cursors = vec![0usize; meta.key_names.len()];
     let mut fb_cursor = 0usize;
     let mut eol_pos = 0usize;
-    let mut out = Vec::with_capacity(meta.num_lines * 128);
+    let est_cap = meta
+        .num_lines
+        .saturating_mul(128)
+        .min(max_out_bytes)
+        .min(4 * 1024 * 1024);
+    let mut out = Vec::with_capacity(est_cap);
 
     for (line_idx, &sid) in schema_ids.iter().enumerate() {
         let eol = if eol_pos < meta.non_default_eols.len() && meta.non_default_eols[eol_pos].0 == line_idx {
@@ -455,7 +482,7 @@ pub fn decode_jsonl(meta_cbor: &[u8], streams: &[(&str, &[u8])]) -> Result<Vec<u
             let fb = fallback
                 .as_ref()
                 .ok_or_else(|| TfsError::InvalidFormat("missing jsonl fallback stream".into()))?;
-            out.extend_from_slice(fb.get(fb_cursor));
+            out.extend_from_slice(fb.get_checked(fb_cursor)?);
             fb_cursor += 1;
         } else {
             let sdef = meta
@@ -470,20 +497,30 @@ pub fn decode_jsonl(meta_cbor: &[u8], streams: &[(&str, &[u8])]) -> Result<Vec<u
                     out.extend_from_slice(item_sep);
                 }
                 let k_idx = kid as usize;
+                let key_name = meta
+                    .key_names
+                    .get(k_idx)
+                    .ok_or_else(|| TfsError::InvalidFormat(format!("invalid jsonl key_id {kid}")))?;
                 out.push(b'"');
-                out.extend_from_slice(meta.key_names[k_idx].as_bytes());
+                out.extend_from_slice(key_name.as_bytes());
                 out.push(b'"');
                 out.extend_from_slice(kv_sep);
-                let col = key_cols[k_idx]
-                    .as_ref()
+                let col = key_cols
+                    .get(k_idx)
+                    .and_then(|c| c.as_ref())
                     .ok_or_else(|| TfsError::InvalidFormat(format!("missing jsonl key:{k_idx}")))?;
-                let cur = key_cursors[k_idx];
-                out.extend_from_slice(col.get(cur));
+                let cur = *key_cursors
+                    .get(k_idx)
+                    .ok_or_else(|| TfsError::InvalidFormat(format!("invalid jsonl key:{k_idx}")))?;
+                out.extend_from_slice(col.get_checked(cur)?);
                 key_cursors[k_idx] = cur + 1;
             }
             out.push(b'}');
         }
         out.extend_from_slice(eol.bytes());
+        if out.len() > max_out_bytes {
+            return Err(TfsError::InvalidFormat("jsonl output exceeds safety limit".into()));
+        }
     }
 
     Ok(out)

@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::container::RoundtripMode;
 use crate::error::{Result, TfsError};
-use crate::transform::col_enc::{decode_column, encode_column};
+use crate::transform::col_enc::encode_column;
 use crate::transform::EncodedTransform;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -511,10 +511,22 @@ pub fn encode_tabular(
 
 /// Reconstruct exact original CSV/TSV chunk bytes from `TabularMeta` + encoded column streams.
 pub fn decode_tabular(meta_cbor: &[u8], col_streams: &[&[u8]]) -> Result<Vec<u8>> {
+    decode_tabular_bounded(meta_cbor, col_streams, crate::transform::col_enc::MAX_COL_DATA_BYTES)
+}
+
+/// Reconstruct CSV/TSV chunk bytes with a strict decoded-output byte cap.
+pub fn decode_tabular_bounded(
+    meta_cbor: &[u8],
+    col_streams: &[&[u8]],
+    max_out_bytes: usize,
+) -> Result<Vec<u8>> {
     let meta: TabularMeta = ciborium::from_reader(meta_cbor)
         .map_err(|e| TfsError::InvalidFormat(format!("tabular meta decode failed: {e}")))?;
 
     let num_cols = meta.col_names.len();
+    if num_cols == 0 {
+        return Err(TfsError::InvalidFormat("tabular chunk has 0 columns".into()));
+    }
     if col_streams.len() != num_cols {
         return Err(TfsError::InvalidFormat(format!(
             "tabular stream count mismatch (expected {num_cols}, got {})",
@@ -524,10 +536,43 @@ pub fn decode_tabular(meta_cbor: &[u8], col_streams: &[&[u8]]) -> Result<Vec<u8>
 
     let mut decoded_cols = Vec::with_capacity(num_cols);
     for buf in col_streams {
-        decoded_cols.push(decode_column(buf)?);
+        decoded_cols.push(crate::transform::col_enc::decode_column_bounded(
+            buf,
+            max_out_bytes,
+        )?);
     }
 
-    let mut out = Vec::with_capacity(meta.preamble.len() + meta.num_rows * 64);
+    let col_rows = decoded_cols[0].len();
+    for (ci, col) in decoded_cols.iter().enumerate() {
+        if col.len() != col_rows {
+            return Err(TfsError::InvalidFormat(format!(
+                "tabular column {ci} length {} != column 0 length {col_rows}",
+                col.len()
+            )));
+        }
+    }
+    let header_extra = usize::from(meta.header_row.is_some());
+    let expected_total_rows = col_rows
+        .checked_add(meta.ragged_rows.len())
+        .and_then(|v| v.checked_add(header_extra))
+        .ok_or_else(|| TfsError::InvalidFormat("tabular row count overflow".into()))?;
+    if meta.num_rows != expected_total_rows {
+        return Err(TfsError::InvalidFormat(format!(
+            "tabular num_rows ({}) does not match decoded rows ({expected_total_rows})",
+            meta.num_rows
+        )));
+    }
+
+    let est_cap = meta
+        .num_rows
+        .saturating_mul(64)
+        .saturating_add(meta.preamble.len())
+        .min(max_out_bytes)
+        .min(4 * 1024 * 1024);
+    let mut out = Vec::with_capacity(est_cap);
+    if meta.preamble.len() > max_out_bytes {
+        return Err(TfsError::InvalidFormat("tabular preamble exceeds output limit".into()));
+    }
     out.extend_from_slice(&meta.preamble);
 
     let mut ragged_pos = 0usize;
@@ -547,6 +592,9 @@ pub fn decode_tabular(meta_cbor: &[u8], col_streams: &[&[u8]]) -> Result<Vec<u8>
             if let Some(ref hdr) = meta.header_row {
                 out.extend_from_slice(hdr);
                 out.extend_from_slice(eol.bytes());
+                if out.len() > max_out_bytes {
+                    return Err(TfsError::InvalidFormat("tabular output exceeds safety limit".into()));
+                }
                 continue;
             }
         }
@@ -559,14 +607,15 @@ pub fn decode_tabular(meta_cbor: &[u8], col_streams: &[&[u8]]) -> Result<Vec<u8>
                 if c > 0 {
                     out.push(meta.delimiter);
                 }
-                if normal_row_idx >= col.len() {
-                    return Err(TfsError::InvalidFormat("tabular column shorter than row count".into()));
-                }
-                out.extend_from_slice(col.get(normal_row_idx));
+                let cell = col.get_checked(normal_row_idx)?;
+                out.extend_from_slice(cell);
             }
             normal_row_idx += 1;
         }
         out.extend_from_slice(eol.bytes());
+        if out.len() > max_out_bytes {
+            return Err(TfsError::InvalidFormat("tabular output exceeds safety limit".into()));
+        }
     }
 
     Ok(out)

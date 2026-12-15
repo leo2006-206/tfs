@@ -67,6 +67,16 @@ pub fn decode_transform(
     meta_cbor: Option<&[u8]>,
     streams: &[(&str, &[u8])],
 ) -> Result<Vec<u8>> {
+    decode_transform_bounded(kind, meta_cbor, streams, col_enc::MAX_COL_DATA_BYTES)
+}
+
+/// Reconstruct the raw chunk bytes with a hard decoded-output byte cap against amplification bombs.
+pub fn decode_transform_bounded(
+    kind: TransformKind,
+    meta_cbor: Option<&[u8]>,
+    streams: &[(&str, &[u8])],
+    max_out_bytes: usize,
+) -> Result<Vec<u8>> {
     match kind {
         TransformKind::Raw => streams
             .first()
@@ -75,28 +85,36 @@ pub fn decode_transform(
         TransformKind::Tabular => {
             let meta = meta_cbor
                 .ok_or_else(|| TfsError::InvalidFormat("tabular chunk missing meta".into()))?;
-            let mut cols: Vec<&[u8]> = vec![&[]; streams.len()];
+            let mut cols: Vec<Option<&[u8]>> = vec![None; streams.len()];
             for &(role, buf) in streams {
                 if let Some(rest) = role.strip_prefix("col:") {
                     let idx: usize = rest.parse().map_err(|_| {
                         TfsError::InvalidFormat(format!("bad tabular stream role: {role}"))
                     })?;
                     if idx < cols.len() {
-                        cols[idx] = buf;
+                        cols[idx] = Some(buf);
                     }
                 }
             }
-            tabular::decode_tabular(meta, &cols)
+            let col_slices: Vec<&[u8]> = cols
+                .into_iter()
+                .map(|opt| {
+                    opt.ok_or_else(|| {
+                        TfsError::InvalidFormat("missing tabular column stream".into())
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            tabular::decode_tabular_bounded(meta, &col_slices, max_out_bytes)
         }
         TransformKind::Jsonl => {
             let meta = meta_cbor
                 .ok_or_else(|| TfsError::InvalidFormat("jsonl chunk missing meta".into()))?;
-            jsonl::decode_jsonl(meta, streams)
+            jsonl::decode_jsonl_bounded(meta, streams, max_out_bytes)
         }
         TransformKind::LogTemplate => {
             let meta = meta_cbor
                 .ok_or_else(|| TfsError::InvalidFormat("log_template chunk missing meta".into()))?;
-            log_template::decode_log_template(meta, streams)
+            log_template::decode_log_template_bounded(meta, streams, max_out_bytes)
         }
         TransformKind::FrontCode => {
             let meta = meta_cbor
@@ -106,7 +124,7 @@ pub fn decode_transform(
                 .find(|(r, _)| *r == "lines")
                 .map(|(_, b)| *b)
                 .ok_or_else(|| TfsError::InvalidFormat("frontcode missing lines stream".into()))?;
-            frontcode::decode_frontcode(meta, line_buf)
+            frontcode::decode_frontcode_bounded(meta, line_buf, max_out_bytes)
         }
     }
 }

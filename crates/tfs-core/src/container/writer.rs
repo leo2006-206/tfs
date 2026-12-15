@@ -255,7 +255,7 @@ fn extract_mtime(meta: &fs::Metadata) -> i64 {
 #[cfg(unix)]
 fn extract_mode(meta: &fs::Metadata) -> u32 {
     use std::os::unix::fs::PermissionsExt;
-    meta.permissions().mode() & 0o7777
+    meta.permissions().mode() & 0o0777
 }
 
 #[cfg(not(unix))]

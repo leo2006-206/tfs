@@ -13,3 +13,8 @@ tfs-core = { path = "../tfs-core" }
 clap.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+ciborium.workspace = true
+crc32fast.workspace = true
+xz2.workspace = true

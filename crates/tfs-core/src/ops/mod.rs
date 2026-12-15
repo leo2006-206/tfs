@@ -192,10 +192,19 @@ pub struct UnpackSummary {
 }
 
 fn sanitize_dest_path(dest: &Path, member_path: &str) -> Result<PathBuf> {
+    if member_path.is_empty() || member_path.contains('\0') {
+        return Err(TfsError::InvalidFormat(format!(
+            "unsafe archive path rejected: {member_path}"
+        )));
+    }
     let mut out = dest.to_path_buf();
+    let mut normal_count = 0usize;
     for comp in Path::new(member_path).components() {
         match comp {
-            Component::Normal(p) => out.push(p),
+            Component::Normal(p) => {
+                out.push(p);
+                normal_count += 1;
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(TfsError::InvalidFormat(format!(
@@ -204,15 +213,120 @@ fn sanitize_dest_path(dest: &Path, member_path: &str) -> Result<PathBuf> {
             }
         }
     }
+    if normal_count == 0 {
+        return Err(TfsError::InvalidFormat(format!(
+            "unsafe archive path rejected (no file component): {member_path}"
+        )));
+    }
     Ok(out)
 }
 
-/// Extract all or glob-filtered entries from `arc` into `dest_dir`, verifying SHA-256 in strict mode.
+/// Safely create parent directories inside `dest_dir` without traversing any symlinks (C1).
+fn ensure_safe_parent_dirs(dest_dir: &Path, canon_dest: &Path, target: &Path) -> Result<()> {
+    let rel = target.strip_prefix(dest_dir).map_err(|_| {
+        TfsError::InvalidFormat(format!("target escapes destination: {}", target.display()))
+    })?;
+    let mut cur = dest_dir.to_path_buf();
+    if let Some(rel_parent) = rel.parent() {
+        for comp in rel_parent.components() {
+            let Component::Normal(seg) = comp else {
+                return Err(TfsError::InvalidFormat(format!(
+                    "unsafe parent component in {}",
+                    target.display()
+                )));
+            };
+            cur.push(seg);
+            match fs::symlink_metadata(&cur) {
+                Ok(md) => {
+                    if md.file_type().is_symlink() {
+                        return Err(TfsError::InvalidFormat(format!(
+                            "refusing to traverse symlink directory during unpack: {}",
+                            cur.display()
+                        )));
+                    }
+                    if !md.is_dir() {
+                        return Err(TfsError::InvalidFormat(format!(
+                            "parent path exists and is not a directory: {}",
+                            cur.display()
+                        )));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir(&cur)?;
+                }
+                Err(e) => return Err(TfsError::Io(e)),
+            }
+        }
+    }
+    let canon_parent = fs::canonicalize(&cur)?;
+    if !canon_parent.starts_with(canon_dest) {
+        return Err(TfsError::InvalidFormat(format!(
+            "unpack destination escapes target directory: {}",
+            target.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Open `target` safely for extraction: never follow symlinks, and refuse to overwrite unless `force` is true.
+fn open_unpack_target(target: &Path, force: bool) -> Result<File> {
+    match fs::symlink_metadata(target) {
+        Ok(md) => {
+            if md.file_type().is_symlink() {
+                return Err(TfsError::InvalidFormat(format!(
+                    "refusing to overwrite symlink during unpack: {}",
+                    target.display()
+                )));
+            }
+            if md.is_dir() {
+                return Err(TfsError::InvalidFormat(format!(
+                    "refusing to overwrite directory with file: {}",
+                    target.display()
+                )));
+            }
+            if !force {
+                return Err(TfsError::InvalidFormat(format!(
+                    "refusing to overwrite existing file '{}' (pass --force to overwrite)",
+                    target.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(TfsError::Io(e)),
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true);
+    if force {
+        opts.create(true).truncate(true);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(0x20000); // O_NOFOLLOW
+        }
+    } else {
+        opts.create_new(true);
+    }
+    Ok(opts.open(target)?)
+}
+
+/// Extract all or glob-filtered entries from `arc` into `dest_dir`, refusing to overwrite existing files.
 pub fn unpack_archive(
     arc: &Archive,
     dest_dir: &Path,
     globs: &[String],
     verify_sha256: bool,
+) -> Result<UnpackSummary> {
+    unpack_archive_with_options(arc, dest_dir, globs, verify_sha256, false)
+}
+
+/// Extract all or glob-filtered entries from `arc` into `dest_dir`, with explicit overwrite control (`force`).
+pub fn unpack_archive_with_options(
+    arc: &Archive,
+    dest_dir: &Path,
+    globs: &[String],
+    verify_sha256: bool,
+    force: bool,
 ) -> Result<UnpackSummary> {
     let matches = find_entries(
         arc,
@@ -223,11 +337,40 @@ pub fn unpack_archive(
     )?;
 
     fs::create_dir_all(dest_dir)?;
+    let canon_dest = fs::canonicalize(dest_dir)?;
     let mut files_extracted = 0usize;
     let mut bytes_extracted = 0u64;
 
     for m in matches {
         let entry = &arc.entries()[m.index];
+        let target = sanitize_dest_path(dest_dir, &entry.path)?;
+        ensure_safe_parent_dirs(dest_dir, &canon_dest, &target)?;
+
+        // Check overwrite / symlink safety before spending CPU decompressing
+        match fs::symlink_metadata(&target) {
+            Ok(md) if md.file_type().is_symlink() => {
+                return Err(TfsError::InvalidFormat(format!(
+                    "refusing to overwrite symlink during unpack: {}",
+                    target.display()
+                )));
+            }
+            Ok(md) if md.is_dir() => {
+                return Err(TfsError::InvalidFormat(format!(
+                    "refusing to overwrite directory with file: {}",
+                    target.display()
+                )));
+            }
+            Ok(_) if !force => {
+                return Err(TfsError::InvalidFormat(format!(
+                    "refusing to overwrite existing file '{}' (pass --force to overwrite)",
+                    target.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(TfsError::Io(e)),
+        }
+
         let data = arc.read_entry_bytes(m.index)?;
 
         if verify_sha256 && entry.roundtrip_mode == RoundtripMode::Strict {
@@ -242,17 +385,14 @@ pub fn unpack_archive(
             }
         }
 
-        let target = sanitize_dest_path(dest_dir, &entry.path)?;
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut f = File::create(&target)?;
+        let mut f = open_unpack_target(&target, force)?;
         f.write_all(&data)?;
 
         #[cfg(unix)]
         if entry.unix_mode != 0 {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&target, fs::Permissions::from_mode(entry.unix_mode));
+            let safe_mode = entry.unix_mode & 0o0777;
+            let _ = fs::set_permissions(&target, fs::Permissions::from_mode(safe_mode));
         }
 
         files_extracted += 1;
@@ -651,39 +791,57 @@ fn try_grep_log_template_direct(
         .ok_or_else(|| TfsError::InvalidFormat("log_template missing tpl_ids".into()))?;
     let tid_bytes = arc.read_stream_bytes(tid_ref)?;
     let mut pos = 0usize;
-    let n = read_varint(&tid_bytes, &mut pos)? as usize;
-    if pos >= tid_bytes.len() {
-        return Err(TfsError::InvalidFormat("truncated tpl_ids".into()));
-    }
-    let width = tid_bytes[pos];
+    let n_u64 = read_varint(&tid_bytes, &mut pos)?;
+    let n = usize::try_from(n_u64)
+        .map_err(|_| TfsError::InvalidFormat("tpl_ids length exceeds usize".into()))?;
+    let &width = tid_bytes
+        .get(pos)
+        .ok_or_else(|| TfsError::InvalidFormat("truncated tpl_ids".into()))?;
     pos += 1;
-    let mut tpl_ids = Vec::with_capacity(n);
+    if n > tid_bytes.len().saturating_sub(pos) || n > crate::transform::col_enc::MAX_COL_ROWS {
+        return Err(TfsError::InvalidFormat("truncated or oversized tpl_ids".into()));
+    }
+    let mut tpl_ids = Vec::new();
+    tpl_ids
+        .try_reserve_exact(n)
+        .map_err(|_| TfsError::InvalidFormat("tpl_ids allocation failed".into()))?;
     match width {
         1 => {
-            if pos + n > tid_bytes.len() {
-                return Err(TfsError::InvalidFormat("truncated u8 tpl_ids".into()));
-            }
-            for &b in &tid_bytes[pos..pos + n] {
+            let end = pos
+                .checked_add(n)
+                .ok_or_else(|| TfsError::InvalidFormat("tpl_ids range overflow".into()))?;
+            let sl = tid_bytes
+                .get(pos..end)
+                .ok_or_else(|| TfsError::InvalidFormat("truncated u8 tpl_ids".into()))?;
+            for &b in sl {
                 tpl_ids.push(b as u32);
             }
         }
         2 => {
             for _ in 0..n {
-                tpl_ids.push(read_varint(&tid_bytes, &mut pos)? as u32);
+                let v = read_varint(&tid_bytes, &mut pos)?;
+                let v32 = u32::try_from(v)
+                    .map_err(|_| TfsError::InvalidFormat("tpl_id exceeds u32".into()))?;
+                tpl_ids.push(v32);
             }
         }
         w => return Err(TfsError::InvalidFormat(format!("bad tpl_ids width {w}"))),
     }
 
     if files_with_matches {
-        if tpl_ids.iter().any(|&tid| static_hit[tid as usize]) {
-            return Ok(Some(vec![GrepMatch {
-                path: entry_path.to_string(),
-                line_number: chunk.line_start + 1,
-                text: String::new(),
-                before: Vec::new(),
-                after: Vec::new(),
-            }]));
+        for &tid in &tpl_ids {
+            let hit = *static_hit
+                .get(tid as usize)
+                .ok_or_else(|| TfsError::InvalidFormat(format!("invalid template_id {tid}")))?;
+            if hit {
+                return Ok(Some(vec![GrepMatch {
+                    path: entry_path.to_string(),
+                    line_number: chunk.line_start + 1,
+                    text: String::new(),
+                    before: Vec::new(),
+                    after: Vec::new(),
+                }]));
+            }
         }
         return Ok(Some(Vec::new()));
     }
@@ -691,8 +849,10 @@ fn try_grep_log_template_direct(
     let mut needed_sids: BTreeSet<usize> = BTreeSet::new();
     for (tid, &hit) in static_hit.iter().enumerate() {
         if hit {
-            for &sid in &meta.templates[tid].slot_streams {
-                needed_sids.insert(sid as usize);
+            if let Some(tpl) = meta.templates.get(tid) {
+                for &sid in &tpl.slot_streams {
+                    needed_sids.insert(sid as usize);
+                }
             }
         }
     }
@@ -705,26 +865,40 @@ fn try_grep_log_template_direct(
         }
     }
 
+    if meta.num_var_streams > 1_048_576 {
+        return Err(TfsError::InvalidFormat("log_template num_var_streams exceeds limit".into()));
+    }
     let mut cursors = vec![0usize; meta.num_var_streams];
     let mut out = Vec::new();
     let mut line_buf = Vec::with_capacity(256);
 
     for (line_idx, &tid) in tpl_ids.iter().enumerate() {
         let t = tid as usize;
-        let tpl = &meta.templates[t];
-        if static_hit[t] {
+        let tpl = meta
+            .templates
+            .get(t)
+            .ok_or_else(|| TfsError::InvalidFormat(format!("invalid template_id {tid}")))?;
+        let is_hit = *static_hit
+            .get(t)
+            .ok_or_else(|| TfsError::InvalidFormat(format!("invalid template_id {tid}")))?;
+        if is_hit {
+            if tpl.spans.len() < tpl.slot_streams.len() {
+                return Err(TfsError::InvalidFormat("log_template spans shorter than slots".into()));
+            }
             line_buf.clear();
             for (slot_i, &sid_u32) in tpl.slot_streams.iter().enumerate() {
                 let sid = sid_u32 as usize;
                 line_buf.extend_from_slice(&tpl.spans[slot_i]);
-                let cur = cursors[sid];
+                let cur = *cursors
+                    .get(sid)
+                    .ok_or_else(|| TfsError::InvalidFormat(format!("invalid var:{sid}")))?;
                 if let Some(col) = decoded_vars.get(&sid) {
-                    line_buf.extend_from_slice(col.get(cur));
+                    line_buf.extend_from_slice(col.get_checked(cur)?);
                 }
                 cursors[sid] = cur + 1;
             }
-            if let Some(last) = tpl.spans.last() {
-                line_buf.extend_from_slice(last);
+            if tpl.spans.len() > tpl.slot_streams.len() {
+                line_buf.extend_from_slice(&tpl.spans[tpl.slot_streams.len()]);
             }
             out.push(GrepMatch {
                 path: entry_path.to_string(),
@@ -741,7 +915,9 @@ fn try_grep_log_template_direct(
             for &sid_u32 in &tpl.slot_streams {
                 let sid = sid_u32 as usize;
                 if needed_sids.contains(&sid) {
-                    cursors[sid] += 1;
+                    if let Some(slot) = cursors.get_mut(sid) {
+                        *slot += 1;
+                    }
                 }
             }
         }

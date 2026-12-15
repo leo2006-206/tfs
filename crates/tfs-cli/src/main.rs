@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use tfs_core::container::pack_paths;
 use tfs_core::ops::{
     archive_info, cat_entry, find_entries, grep_archive, head_lines, slice_lines, tail_lines,
-    unpack_archive, wc_entries, FindFilter, GrepOptions,
+    unpack_archive_with_options, wc_entries, FindFilter, GrepOptions,
 };
 use tfs_core::{
     inspect_schema, query_entry, Archive, CodecOptions, CodecRegistry, DetectedKind, EntrySchema,
@@ -170,6 +170,10 @@ enum Commands {
         /// Skip SHA-256 verification during extraction
         #[arg(long)]
         no_verify: bool,
+
+        /// Overwrite existing files at the destination
+        #[arg(short = 'f', long)]
+        force: bool,
     },
 
     /// Verify block CRC32 checksums and strict SHA-256 digests
@@ -583,9 +587,10 @@ fn run() -> Result<()> {
             globs,
             output,
             no_verify,
+            force,
         } => {
             let arc = Archive::open(&archive, registry)?;
-            let sum = unpack_archive(&arc, &output, &globs, !no_verify)?;
+            let sum = unpack_archive_with_options(&arc, &output, &globs, !no_verify, force)?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&sum)?);
             } else {

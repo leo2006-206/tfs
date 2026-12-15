@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, TfsError};
-use crate::transform::col_enc::{decode_column, encode_column, read_varint, write_varint};
+use crate::transform::col_enc::{encode_column, read_varint, write_varint};
 use crate::transform::tabular::Eol;
 use crate::transform::EncodedTransform;
 
@@ -255,8 +255,20 @@ pub fn encode_log_template(data: &[u8]) -> Result<Option<EncodedTransform>> {
 }
 
 pub fn decode_log_template(meta_cbor: &[u8], streams: &[(&str, &[u8])]) -> Result<Vec<u8>> {
+    decode_log_template_bounded(meta_cbor, streams, crate::transform::col_enc::MAX_COL_DATA_BYTES)
+}
+
+pub fn decode_log_template_bounded(
+    meta_cbor: &[u8],
+    streams: &[(&str, &[u8])],
+    max_out_bytes: usize,
+) -> Result<Vec<u8>> {
     let meta: LogTemplateMeta = ciborium::from_reader(meta_cbor)
         .map_err(|e| TfsError::InvalidFormat(format!("log_template meta decode failed: {e}")))?;
+
+    if meta.num_var_streams > 1_048_576 {
+        return Err(TfsError::InvalidFormat("log_template num_var_streams exceeds limit".into()));
+    }
 
     let mut tpl_ids = Vec::new();
     let mut var_cols: Vec<Option<crate::transform::col_enc::DecodedColumn>> =
@@ -265,25 +277,39 @@ pub fn decode_log_template(meta_cbor: &[u8], streams: &[(&str, &[u8])]) -> Resul
     for (role, buf) in streams {
         if *role == "tpl_ids" {
             let mut pos = 0usize;
-            let n = read_varint(buf, &mut pos)? as usize;
-            if pos >= buf.len() {
-                return Err(TfsError::InvalidFormat("truncated tpl_ids".into()));
-            }
-            let width = buf[pos];
+            let n_u64 = read_varint(buf, &mut pos)?;
+            let n = usize::try_from(n_u64)
+                .map_err(|_| TfsError::InvalidFormat("tpl_ids length exceeds usize".into()))?;
+            let &width = buf
+                .get(pos)
+                .ok_or_else(|| TfsError::InvalidFormat("truncated tpl_ids".into()))?;
             pos += 1;
-            tpl_ids = Vec::with_capacity(n);
+            if n > buf.len().saturating_sub(pos) || n > crate::transform::col_enc::MAX_COL_ROWS {
+                return Err(TfsError::InvalidFormat("truncated or oversized tpl_ids".into()));
+            }
+            tpl_ids = Vec::new();
+            tpl_ids
+                .try_reserve_exact(n)
+                .map_err(|_| TfsError::InvalidFormat("tpl_ids allocation failed".into()))?;
             match width {
                 1 => {
-                    if pos + n > buf.len() {
-                        return Err(TfsError::InvalidFormat("truncated u8 tpl_ids".into()));
-                    }
-                    for &b in &buf[pos..pos + n] {
+                    let end = pos
+                        .checked_add(n)
+                        .ok_or_else(|| TfsError::InvalidFormat("tpl_ids range overflow".into()))?;
+                    let sl = buf
+                        .get(pos..end)
+                        .ok_or_else(|| TfsError::InvalidFormat("truncated u8 tpl_ids".into()))?;
+                    for &b in sl {
                         tpl_ids.push(b as u32);
                     }
                 }
                 2 => {
                     for _ in 0..n {
-                        tpl_ids.push(read_varint(buf, &mut pos)? as u32);
+                        let v = read_varint(buf, &mut pos)?;
+                        let v32 = u32::try_from(v).map_err(|_| {
+                            TfsError::InvalidFormat("tpl_id exceeds u32".into())
+                        })?;
+                        tpl_ids.push(v32);
                     }
                 }
                 w => return Err(TfsError::InvalidFormat(format!("bad tpl_ids width {w}"))),
@@ -293,7 +319,10 @@ pub fn decode_log_template(meta_cbor: &[u8], streams: &[(&str, &[u8])]) -> Resul
                 .parse()
                 .map_err(|_| TfsError::InvalidFormat(format!("bad var stream role: {role}")))?;
             if sid < var_cols.len() {
-                var_cols[sid] = Some(decode_column(buf)?);
+                var_cols[sid] = Some(crate::transform::col_enc::decode_column_bounded(
+                    buf,
+                    max_out_bytes,
+                )?);
             }
         }
     }
@@ -304,7 +333,12 @@ pub fn decode_log_template(meta_cbor: &[u8], streams: &[(&str, &[u8])]) -> Resul
 
     let mut cursors = vec![0usize; meta.num_var_streams];
     let mut eol_pos = 0usize;
-    let mut out = Vec::with_capacity(meta.num_lines * 80);
+    let est_cap = meta
+        .num_lines
+        .saturating_mul(80)
+        .min(max_out_bytes)
+        .min(4 * 1024 * 1024);
+    let mut out = Vec::with_capacity(est_cap);
 
     for (line_idx, &tid) in tpl_ids.iter().enumerate() {
         let eol = if eol_pos < meta.non_default_eols.len() && meta.non_default_eols[eol_pos].0 == line_idx {
@@ -319,20 +353,30 @@ pub fn decode_log_template(meta_cbor: &[u8], streams: &[(&str, &[u8])]) -> Resul
             .templates
             .get(tid as usize)
             .ok_or_else(|| TfsError::InvalidFormat(format!("invalid template_id {tid}")))?;
+        if tpl.spans.len() < tpl.slot_streams.len() {
+            return Err(TfsError::InvalidFormat("log_template spans shorter than slots".into()));
+        }
 
         for (slot_i, &sid) in tpl.slot_streams.iter().enumerate() {
             out.extend_from_slice(&tpl.spans[slot_i]);
-            let col = var_cols[sid as usize]
-                .as_ref()
+            let sid_idx = sid as usize;
+            let col = var_cols
+                .get(sid_idx)
+                .and_then(|c| c.as_ref())
                 .ok_or_else(|| TfsError::InvalidFormat(format!("missing var:{sid}")))?;
-            let cur = cursors[sid as usize];
-            out.extend_from_slice(col.get(cur));
-            cursors[sid as usize] = cur + 1;
+            let cur = *cursors
+                .get(sid_idx)
+                .ok_or_else(|| TfsError::InvalidFormat(format!("invalid var:{sid}")))?;
+            out.extend_from_slice(col.get_checked(cur)?);
+            cursors[sid_idx] = cur + 1;
         }
-        if let Some(last_span) = tpl.spans.last() {
-            out.extend_from_slice(last_span);
+        if tpl.spans.len() > tpl.slot_streams.len() {
+            out.extend_from_slice(&tpl.spans[tpl.slot_streams.len()]);
         }
         out.extend_from_slice(eol.bytes());
+        if out.len() > max_out_bytes {
+            return Err(TfsError::InvalidFormat("log_template output exceeds safety limit".into()));
+        }
     }
 
     Ok(out)

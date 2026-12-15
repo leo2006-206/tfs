@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, TfsError};
-use crate::transform::col_enc::{decode_column, lcp_len, write_varint, ColEncTag};
+use crate::transform::col_enc::{lcp_len, write_varint, ColEncTag};
 use crate::transform::tabular::Eol;
 use crate::transform::EncodedTransform;
 
@@ -110,13 +110,27 @@ pub fn encode_frontcode(data: &[u8], force: bool) -> Result<Option<EncodedTransf
 }
 
 pub fn decode_frontcode(meta_cbor: &[u8], stream: &[u8]) -> Result<Vec<u8>> {
+    decode_frontcode_bounded(meta_cbor, stream, crate::transform::col_enc::MAX_COL_DATA_BYTES)
+}
+
+pub fn decode_frontcode_bounded(
+    meta_cbor: &[u8],
+    stream: &[u8],
+    max_out_bytes: usize,
+) -> Result<Vec<u8>> {
     let meta: FrontCodeMeta = ciborium::from_reader(meta_cbor)
         .map_err(|e| TfsError::InvalidFormat(format!("frontcode meta decode failed: {e}")))?;
-    let col = decode_column(stream)?;
+    let col = crate::transform::col_enc::decode_column_bounded(stream, max_out_bytes)?;
     if col.len() != meta.num_lines {
         return Err(TfsError::InvalidFormat("frontcode line count mismatch".into()));
     }
-    let mut out = Vec::with_capacity(col.data.len() + meta.num_lines * 2);
+    let est_cap = col
+        .data
+        .len()
+        .saturating_add(meta.num_lines.saturating_mul(2))
+        .min(max_out_bytes)
+        .min(4 * 1024 * 1024);
+    let mut out = Vec::with_capacity(est_cap);
     let mut eol_pos = 0usize;
     for i in 0..meta.num_lines {
         let eol = if eol_pos < meta.non_default_eols.len() && meta.non_default_eols[eol_pos].0 == i {
@@ -126,8 +140,11 @@ pub fn decode_frontcode(meta_cbor: &[u8], stream: &[u8]) -> Result<Vec<u8>> {
         } else {
             meta.default_eol
         };
-        out.extend_from_slice(col.get(i));
+        out.extend_from_slice(col.get_checked(i)?);
         out.extend_from_slice(eol.bytes());
+        if out.len() > max_out_bytes {
+            return Err(TfsError::InvalidFormat("frontcode output exceeds safety limit".into()));
+        }
     }
     Ok(out)
 }

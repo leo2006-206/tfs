@@ -63,6 +63,9 @@ pub trait ByteCodec: Send + Sync {
     }
 }
 
+/// Hard upper bound on any single decompressed physical block or footer (256 MiB).
+pub const MAX_CODEC_DECOMP_BYTES: usize = 256 * 1024 * 1024;
+
 /// Identity codec for incompressible payloads or raw storage.
 pub struct StoreCodec;
 
@@ -75,9 +78,85 @@ impl ByteCodec for StoreCodec {
         Ok(input.to_vec())
     }
 
-    fn decompress(&self, input: &[u8], _raw_len: usize) -> Result<Vec<u8>> {
+    fn decompress(&self, input: &[u8], raw_len: usize) -> Result<Vec<u8>> {
+        if input.len() != raw_len {
+            return Err(TfsError::Integrity(format!(
+                "store block length mismatch (expected {raw_len}, got {})",
+                input.len()
+            )));
+        }
         Ok(input.to_vec())
     }
+}
+
+fn zstd_decompress_bounded(input: &[u8], dict: Option<&[u8]>, raw_len: usize) -> Result<Vec<u8>> {
+    if raw_len > MAX_CODEC_DECOMP_BYTES {
+        return Err(TfsError::InvalidFormat(format!(
+            "declared raw_len {raw_len} exceeds safety limit {MAX_CODEC_DECOMP_BYTES}"
+        )));
+    }
+    if raw_len == 0 {
+        let mut dec = match dict {
+            Some(d) => zstd::stream::read::Decoder::with_dictionary(input, d),
+            None => zstd::stream::read::Decoder::with_buffer(input),
+        }
+        .map_err(|e| TfsError::Codec {
+            codec: "zstd".into(),
+            message: e.to_string(),
+        })?;
+        let mut probe = [0u8; 1];
+        let n = dec.read(&mut probe).map_err(|e| TfsError::Codec {
+            codec: "zstd".into(),
+            message: e.to_string(),
+        })?;
+        if n != 0 {
+            return Err(TfsError::Integrity(
+                "zstd stream produced bytes despite raw_len == 0".into(),
+            ));
+        }
+        return Ok(Vec::new());
+    }
+    // Use streaming bounded read when declared raw_len is disproportionately large relative to input
+    let safe_bulk_cap = input.len().saturating_mul(256).max(4 * 1024 * 1024);
+    if raw_len <= safe_bulk_cap {
+        let res = match dict {
+            Some(d) => {
+                let mut dec =
+                    zstd::bulk::Decompressor::with_dictionary(d).map_err(|e| TfsError::Codec {
+                        codec: "zstd".into(),
+                        message: e.to_string(),
+                    })?;
+                dec.decompress(input, raw_len)
+            }
+            None => zstd::bulk::decompress(input, raw_len),
+        };
+        return res.map_err(|e| TfsError::Codec {
+            codec: "zstd".into(),
+            message: e.to_string(),
+        });
+    }
+
+    let dec = match dict {
+        Some(d) => zstd::stream::read::Decoder::with_dictionary(input, d),
+        None => zstd::stream::read::Decoder::with_buffer(input),
+    }
+    .map_err(|e| TfsError::Codec {
+        codec: "zstd".into(),
+        message: e.to_string(),
+    })?;
+    let mut out = Vec::with_capacity(input.len().saturating_mul(4).min(1024 * 1024));
+    dec.take((raw_len as u64).saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| TfsError::Codec {
+            codec: "zstd".into(),
+            message: e.to_string(),
+        })?;
+    if out.len() > raw_len {
+        return Err(TfsError::Integrity(format!(
+            "zstd decompressed output exceeded declared raw_len {raw_len}"
+        )));
+    }
+    Ok(out)
 }
 
 /// Default Zstandard codec with optional dictionary training support.
@@ -97,13 +176,7 @@ impl ByteCodec for ZstdCodec {
     }
 
     fn decompress(&self, input: &[u8], raw_len: usize) -> Result<Vec<u8>> {
-        if raw_len == 0 {
-            return Ok(Vec::new());
-        }
-        zstd::bulk::decompress(input, raw_len).map_err(|e| TfsError::Codec {
-            codec: self.id().to_string(),
-            message: e.to_string(),
-        })
+        zstd_decompress_bounded(input, None, raw_len)
     }
 
     fn supports_dict(&self) -> bool {
@@ -148,19 +221,7 @@ impl ByteCodec for ZstdCodec {
         dict: &[u8],
         raw_len: usize,
     ) -> Result<Vec<u8>> {
-        if raw_len == 0 {
-            return Ok(Vec::new());
-        }
-        let mut dec = zstd::bulk::Decompressor::with_dictionary(dict).map_err(|e| {
-            TfsError::Codec {
-                codec: self.id().to_string(),
-                message: e.to_string(),
-            }
-        })?;
-        dec.decompress(input, raw_len).map_err(|e| TfsError::Codec {
-            codec: self.id().to_string(),
-            message: e.to_string(),
-        })
+        zstd_decompress_bounded(input, Some(dict), raw_len)
     }
 }
 
@@ -177,7 +238,15 @@ impl ByteCodec for Lz4Codec {
     }
 
     fn decompress(&self, input: &[u8], raw_len: usize) -> Result<Vec<u8>> {
+        if raw_len > MAX_CODEC_DECOMP_BYTES {
+            return Err(TfsError::InvalidFormat(format!(
+                "declared raw_len {raw_len} exceeds safety limit {MAX_CODEC_DECOMP_BYTES}"
+            )));
+        }
         if raw_len == 0 {
+            if !input.is_empty() {
+                return Err(TfsError::Integrity("non-empty lz4 input for raw_len == 0".into()));
+            }
             return Ok(Vec::new());
         }
         lz4_flex::block::decompress(input, raw_len).map_err(|e| TfsError::Codec {
@@ -209,12 +278,24 @@ impl ByteCodec for XzCodec {
     }
 
     fn decompress(&self, input: &[u8], raw_len: usize) -> Result<Vec<u8>> {
-        let mut dec = xz2::read::XzDecoder::new(input);
-        let mut out = Vec::with_capacity(raw_len);
-        dec.read_to_end(&mut out).map_err(|e| TfsError::Codec {
-            codec: self.id().to_string(),
-            message: e.to_string(),
-        })?;
+        if raw_len > MAX_CODEC_DECOMP_BYTES {
+            return Err(TfsError::InvalidFormat(format!(
+                "declared raw_len {raw_len} exceeds safety limit {MAX_CODEC_DECOMP_BYTES}"
+            )));
+        }
+        let dec = xz2::read::XzDecoder::new(input);
+        let mut out = Vec::with_capacity(raw_len.min(1024 * 1024));
+        dec.take((raw_len as u64).saturating_add(1))
+            .read_to_end(&mut out)
+            .map_err(|e| TfsError::Codec {
+                codec: self.id().to_string(),
+                message: e.to_string(),
+            })?;
+        if out.len() > raw_len {
+            return Err(TfsError::Integrity(format!(
+                "xz decompressed stream exceeded declared raw_len {raw_len}"
+            )));
+        }
         Ok(out)
     }
 }

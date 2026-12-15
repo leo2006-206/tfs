@@ -136,6 +136,14 @@ fn query_tabular(
                 .as_deref()
                 .ok_or_else(|| TfsError::InvalidFormat("tabular chunk missing meta".into()))?;
             let meta = parse_tabular_meta(meta_bytes)?;
+            if meta.col_names.is_empty() {
+                return Err(TfsError::InvalidFormat("tabular chunk has 0 columns".into()));
+            }
+            if meta.num_rows > crate::transform::col_enc::MAX_COL_ROWS {
+                return Err(TfsError::InvalidFormat(
+                    "tabular chunk num_rows exceeds safety limit".into(),
+                ));
+            }
             let col_map: HashMap<&str, usize> = meta
                 .col_names
                 .iter()
@@ -214,7 +222,7 @@ fn query_tabular(
                         let col_name = path.first()?;
                         let &c_idx = col_map.get(col_name.as_str())?;
                         let col = decoded.get(&c_idx)?;
-                        let bytes = col.get(normal_idx);
+                        let bytes = col.get_checked(normal_idx).ok()?;
                         let s = std::str::from_utf8(bytes).ok()?;
                         Some(FieldVal::from_csv_cell(s))
                     }),
@@ -225,7 +233,10 @@ fn query_tabular(
                     for opt_idx in &select_indices {
                         match opt_idx {
                             Some(c_idx) => {
-                                let bytes = decoded[c_idx].get(normal_idx);
+                                let col = decoded.get(c_idx).ok_or_else(|| {
+                                    TfsError::InvalidFormat(format!("missing decoded col {c_idx}"))
+                                })?;
+                                let bytes = col.get_checked(normal_idx)?;
                                 let s = String::from_utf8_lossy(bytes);
                                 row_vals.push(csv_cell_to_json(&s));
                             }
@@ -411,10 +422,20 @@ fn extract_json_val(raw: &[u8], rest: &[String]) -> serde_json::Value {
 
 fn decode_u32_varints(buf: &[u8]) -> Result<Vec<u32>> {
     let mut pos = 0usize;
-    let n = read_varint(buf, &mut pos)? as usize;
-    let mut out = Vec::with_capacity(n);
+    let n_u64 = read_varint(buf, &mut pos)?;
+    let n = usize::try_from(n_u64)
+        .map_err(|_| TfsError::InvalidFormat("u32 varint count exceeds usize".into()))?;
+    if n > buf.len().saturating_sub(pos) || n > crate::transform::col_enc::MAX_COL_ROWS {
+        return Err(TfsError::InvalidFormat("truncated or oversized schema_ids".into()));
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(n)
+        .map_err(|_| TfsError::InvalidFormat("schema_ids allocation failed".into()))?;
     for _ in 0..n {
-        out.push(read_varint(buf, &mut pos)? as u32);
+        let v = read_varint(buf, &mut pos)?;
+        let v32 = u32::try_from(v)
+            .map_err(|_| TfsError::InvalidFormat("schema_id exceeds u32".into()))?;
+        out.push(v32);
     }
     Ok(out)
 }
@@ -547,7 +568,7 @@ fn query_jsonl(
                 if sid == 0 {
                     // Verbatim fallback line
                     if let Some(ref fb) = fallback_col {
-                        let line_bytes = fb.get(fb_cursor);
+                        let line_bytes = fb.get_checked(fb_cursor)?;
                         fb_cursor += 1;
                         if let Ok(val) = serde_json::from_slice::<serde_json::Value>(line_bytes) {
                             let matches = match filter {
@@ -572,11 +593,15 @@ fn query_jsonl(
                     continue;
                 }
 
-                let present_list = &schema_needed_keys[(sid - 1) as usize];
+                let present_list = schema_needed_keys
+                    .get((sid - 1) as usize)
+                    .ok_or_else(|| TfsError::InvalidFormat(format!("invalid jsonl schema_id {sid}")))?;
                 for &k_idx in present_list {
-                    let c = key_cursors[k_idx];
-                    row_present[k_idx] = Some(c);
-                    key_cursors[k_idx] = c + 1;
+                    if let Some(c_slot) = key_cursors.get_mut(k_idx) {
+                        let c = *c_slot;
+                        row_present[k_idx] = Some(c);
+                        *c_slot = c + 1;
+                    }
                 }
 
                 let matches = match filter {
@@ -584,8 +609,9 @@ fn query_jsonl(
                     Some(expr) => expr.eval(&|path| {
                         let root = path.first()?;
                         let &k_idx = key_map.get(root.as_str())?;
-                        let cell_idx = row_present[k_idx]?;
-                        let raw = decoded_keys.get(&k_idx)?.get(cell_idx);
+                        let cell_idx = *row_present.get(k_idx)?;
+                        let cell_idx = cell_idx?;
+                        let raw = decoded_keys.get(&k_idx)?.get_checked(cell_idx).ok()?;
                         eval_raw_json_slice(raw, &path[1..])
                     }),
                 };
@@ -594,9 +620,12 @@ fn query_jsonl(
                     let mut row_vals = Vec::with_capacity(select_paths.len());
                     for sp in &select_paths {
                         let v = match sp.first().and_then(|r| key_map.get(r.as_str())) {
-                            Some(&k_idx) => match row_present[k_idx] {
+                            Some(&k_idx) => match row_present.get(k_idx).copied().flatten() {
                                 Some(cell_idx) => {
-                                    let raw = decoded_keys[&k_idx].get(cell_idx);
+                                    let col = decoded_keys.get(&k_idx).ok_or_else(|| {
+                                        TfsError::InvalidFormat(format!("missing decoded key {k_idx}"))
+                                    })?;
+                                    let raw = col.get_checked(cell_idx)?;
                                     extract_json_val(raw, &sp[1..])
                                 }
                                 None => serde_json::Value::Null,

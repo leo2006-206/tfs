@@ -12,6 +12,11 @@ use crate::container::format::*;
 use crate::error::{Result, TfsError};
 
 const DEFAULT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const MAX_FOOTER_COMP_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_FOOTER_RAW_BYTES: usize = 256 * 1024 * 1024;
+const MAX_DICT_BYTES: u32 = 32 * 1024 * 1024;
+const MAX_BLOCK_COMP_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_BLOCK_RAW_BYTES: u64 = 256 * 1024 * 1024;
 
 struct BlockCache {
     max_bytes: usize,
@@ -86,12 +91,29 @@ impl Archive {
         f.read_exact(&mut tbuf)?;
         let trailer = ArchiveTrailer::from_bytes(&tbuf)?;
 
-        if trailer.footer_offset + trailer.footer_comp_len + TRAILER_LEN as u64 > archive_size {
-            return Err(TfsError::InvalidFormat("footer range exceeds archive size".into()));
+        let footer_end = trailer
+            .footer_offset
+            .checked_add(trailer.footer_comp_len)
+            .and_then(|v| v.checked_add(TRAILER_LEN as u64))
+            .ok_or_else(|| TfsError::InvalidFormat("footer range arithmetic overflow".into()))?;
+        if trailer.footer_offset < HEADER_LEN as u64
+            || footer_end > archive_size
+            || trailer.footer_comp_len > MAX_FOOTER_COMP_BYTES
+            || (trailer.footer_raw_len as usize) > MAX_FOOTER_RAW_BYTES
+        {
+            return Err(TfsError::InvalidFormat(
+                "footer range exceeds archive size or safety limits".into(),
+            ));
         }
 
+        let footer_comp_len = usize::try_from(trailer.footer_comp_len)
+            .map_err(|_| TfsError::InvalidFormat("footer_comp_len exceeds usize".into()))?;
         f.seek(SeekFrom::Start(trailer.footer_offset))?;
-        let mut fbytes = vec![0u8; trailer.footer_comp_len as usize];
+        let mut fbytes = Vec::new();
+        fbytes
+            .try_reserve_exact(footer_comp_len)
+            .map_err(|_| TfsError::InvalidFormat("footer buffer allocation failed".into()))?;
+        fbytes.resize(footer_comp_len, 0);
         f.read_exact(&mut fbytes)?;
 
         let crc = crc32fast::hash(&fbytes);
@@ -105,15 +127,56 @@ impl Archive {
         let footer_codec_id = footer_codec_id_from_tag(trailer.footer_codec_tag)?;
         let footer_codec = registry.get(footer_codec_id)?;
         let cbor_raw = footer_codec.decompress(&fbytes, trailer.footer_raw_len as usize)?;
+        if cbor_raw.len() != trailer.footer_raw_len as usize {
+            return Err(TfsError::Integrity(format!(
+                "footer raw_len mismatch (expected {}, got {})",
+                trailer.footer_raw_len,
+                cbor_raw.len()
+            )));
+        }
         let catalog: Catalog = ciborium::from_reader(cbor_raw.as_slice())
             .map_err(|e| TfsError::InvalidFormat(format!("catalog CBOR decode failed: {e}")))?;
 
-        let path_index = catalog
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(i, e)| (e.path.clone(), i))
-            .collect();
+        if catalog.format_version != FORMAT_VERSION {
+            return Err(TfsError::InvalidFormat(format!(
+                "unsupported catalog format_version {} (expected {FORMAT_VERSION})",
+                catalog.format_version
+            )));
+        }
+
+        for (idx, blk) in catalog.blocks.iter().enumerate() {
+            if blk.block_id as usize != idx {
+                return Err(TfsError::InvalidFormat(format!(
+                    "block_id mismatch at index {idx}: got {}",
+                    blk.block_id
+                )));
+            }
+        }
+
+        let mut path_index = HashMap::with_capacity(catalog.entries.len());
+        for (i, e) in catalog.entries.iter().enumerate() {
+            if path_index.insert(e.path.clone(), i).is_some() {
+                return Err(TfsError::InvalidFormat(format!(
+                    "duplicate entry path in catalog: {}",
+                    e.path
+                )));
+            }
+            if let Some(target) = e.dedup_of {
+                let tidx = target as usize;
+                if tidx == i || tidx >= catalog.entries.len() {
+                    return Err(TfsError::InvalidFormat(format!(
+                        "invalid dedup_of target {target} for entry {i} ('{}')",
+                        e.path
+                    )));
+                }
+                if catalog.entries[tidx].dedup_of.is_some() {
+                    return Err(TfsError::InvalidFormat(format!(
+                        "chained dedup_of target {target} for entry {i} ('{}')",
+                        e.path
+                    )));
+                }
+            }
+        }
 
         Ok(Self {
             path,
@@ -172,7 +235,12 @@ impl Archive {
             .get(entry_idx)
             .ok_or_else(|| TfsError::NotFound(format!("entry index {entry_idx}")))?;
         let target_idx = entry.dedup_of.map(|i| i as usize).unwrap_or(entry_idx);
-        Ok(&self.catalog.entries[target_idx].chunks)
+        let target = self
+            .catalog
+            .entries
+            .get(target_idx)
+            .ok_or_else(|| TfsError::InvalidFormat(format!("dedup_of out of range: {target_idx}")))?;
+        Ok(&target.chunks)
     }
 
     fn load_dict(&self, dict_id: u32) -> Result<Arc<Vec<u8>>> {
@@ -185,9 +253,21 @@ impl Archive {
             .iter()
             .find(|d| d.dict_id == dict_id)
             .ok_or_else(|| TfsError::InvalidFormat(format!("missing dict_id {dict_id}")))?;
+        let dict_end = desc
+            .offset
+            .checked_add(desc.len as u64)
+            .ok_or_else(|| TfsError::InvalidFormat("dict range overflow".into()))?;
+        if desc.offset < HEADER_LEN as u64 || dict_end > self.archive_size || desc.len > MAX_DICT_BYTES {
+            return Err(TfsError::InvalidFormat(format!(
+                "dict {dict_id} range exceeds archive bounds or safety limit"
+            )));
+        }
         let mut f = File::open(&self.path)?;
         f.seek(SeekFrom::Start(desc.offset))?;
-        let mut buf = vec![0u8; desc.len as usize];
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(desc.len as usize)
+            .map_err(|_| TfsError::InvalidFormat("dict allocation failed".into()))?;
+        buf.resize(desc.len as usize, 0);
         f.read_exact(&mut buf)?;
         let crc = crc32fast::hash(&buf);
         if crc != desc.crc32 {
@@ -213,9 +293,31 @@ impl Archive {
             .get(block_id as usize)
             .ok_or_else(|| TfsError::InvalidFormat(format!("missing block_id {block_id}")))?;
 
+        let blk_end = desc
+            .offset
+            .checked_add(desc.comp_len)
+            .ok_or_else(|| TfsError::InvalidFormat("block range overflow".into()))?;
+        if desc.offset < HEADER_LEN as u64
+            || blk_end > self.archive_size
+            || desc.comp_len > MAX_BLOCK_COMP_BYTES
+            || desc.raw_len > MAX_BLOCK_RAW_BYTES
+        {
+            return Err(TfsError::InvalidFormat(format!(
+                "block {block_id} exceeds archive bounds or safety limits"
+            )));
+        }
+
+        let comp_len = usize::try_from(desc.comp_len)
+            .map_err(|_| TfsError::InvalidFormat("block comp_len exceeds usize".into()))?;
+        let raw_len = usize::try_from(desc.raw_len)
+            .map_err(|_| TfsError::InvalidFormat("block raw_len exceeds usize".into()))?;
+
         let mut f = File::open(&self.path)?;
         f.seek(SeekFrom::Start(desc.offset))?;
-        let mut comp = vec![0u8; desc.comp_len as usize];
+        let mut comp = Vec::new();
+        comp.try_reserve_exact(comp_len)
+            .map_err(|_| TfsError::InvalidFormat("block buffer allocation failed".into()))?;
+        comp.resize(comp_len, 0);
         f.read_exact(&mut comp)?;
 
         let crc = crc32fast::hash(&comp);
@@ -230,9 +332,9 @@ impl Archive {
         let raw = match desc.dict_id {
             Some(did) => {
                 let dict = self.load_dict(did)?;
-                codec.decompress_with_dict(&comp, &dict, desc.raw_len as usize)?
+                codec.decompress_with_dict(&comp, &dict, raw_len)?
             }
-            None => codec.decompress(&comp, desc.raw_len as usize)?,
+            None => codec.decompress(&comp, raw_len)?,
         };
 
         if raw.len() as u64 != desc.raw_len {
@@ -251,12 +353,17 @@ impl Archive {
     /// Read a single named stream slice from a chunk without decoding other streams (column pruning!).
     pub fn read_stream_bytes(&self, sref: &StreamRef) -> Result<Vec<u8>> {
         let blk = self.read_block(sref.block_id)?;
-        let start = sref.offset_in_block as usize;
-        let end = start + sref.len as usize;
-        if end > blk.len() {
-            return Err(TfsError::InvalidFormat("stream slice out of block bounds".into()));
-        }
-        Ok(blk[start..end].to_vec())
+        let start = usize::try_from(sref.offset_in_block)
+            .map_err(|_| TfsError::InvalidFormat("stream offset exceeds usize".into()))?;
+        let len = usize::try_from(sref.len)
+            .map_err(|_| TfsError::InvalidFormat("stream len exceeds usize".into()))?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| TfsError::InvalidFormat("stream slice range overflow".into()))?;
+        let slice = blk
+            .get(start..end)
+            .ok_or_else(|| TfsError::InvalidFormat("stream slice out of block bounds".into()))?;
+        Ok(slice.to_vec())
     }
 
     /// Reconstruct the raw uncompressed bytes of a single chunk.
@@ -277,14 +384,30 @@ impl Archive {
             .iter()
             .map(|(r, b)| (r.as_str(), b.as_slice()))
             .collect();
-        crate::transform::decode_transform(chunk.transform, chunk.transform_meta.as_deref(), &refs)
+        let max_out = (chunk.raw_len as usize)
+            .saturating_mul(2)
+            .max(16 * 1024 * 1024)
+            .min(MAX_BLOCK_RAW_BYTES as usize);
+        crate::transform::decode_transform_bounded(
+            chunk.transform,
+            chunk.transform_meta.as_deref(),
+            &refs,
+            max_out,
+        )
     }
 
     /// Reconstruct the full raw uncompressed bytes of an entry.
     pub fn read_entry_bytes(&self, entry_idx: usize) -> Result<Vec<u8>> {
-        let entry = &self.catalog.entries[entry_idx];
+        let entry = self
+            .catalog
+            .entries
+            .get(entry_idx)
+            .ok_or_else(|| TfsError::NotFound(format!("entry index {entry_idx}")))?;
         let chunks = self.entry_chunks(entry_idx)?;
-        let mut out = Vec::with_capacity(entry.raw_size as usize);
+        let cap = usize::try_from(entry.raw_size)
+            .unwrap_or(0)
+            .min(16 * 1024 * 1024);
+        let mut out = Vec::with_capacity(cap);
         for chunk in chunks {
             let bytes = self.read_chunk_bytes(chunk)?;
             out.extend_from_slice(&bytes);
@@ -292,8 +415,13 @@ impl Archive {
         Ok(out)
     }
 
-    /// Verify every block CRC32 and every entry's SHA-256 digest in parallel.
+    /// Verify every dictionary CRC32, every block CRC32, and every entry's SHA-256 digest.
     pub fn verify(&self) -> Result<VerifyReport> {
+        // 0. Explicitly verify all dictionaries (even if unreferenced by blocks)
+        for dict in &self.catalog.dicts {
+            self.load_dict(dict.dict_id)?;
+        }
+
         // 1. Verify all physical blocks can be read, pass CRC32, and decompress cleanly
         let block_results: Vec<Result<()>> = (0..self.catalog.blocks.len() as u32)
             .into_par_iter()
@@ -306,12 +434,39 @@ impl Archive {
             r?;
         }
 
-        // 2. Verify SHA-256 of every strict entry (skipping exact dedup duplicates only after primary passes)
+        // 2. Verify SHA-256 of every strict entry and integrity of all dedup_of pointers
         let entry_results: Vec<Result<()>> = (0..self.catalog.entries.len())
             .into_par_iter()
             .map(|idx| {
                 let entry = &self.catalog.entries[idx];
-                if entry.dedup_of.is_some() {
+                if let Some(target_u32) = entry.dedup_of {
+                    let tidx = target_u32 as usize;
+                    if tidx == idx {
+                        return Err(TfsError::Integrity(format!(
+                            "{}: self-referential dedup_of",
+                            entry.path
+                        )));
+                    }
+                    let target = self.catalog.entries.get(tidx).ok_or_else(|| {
+                        TfsError::Integrity(format!(
+                            "{}: dedup_of target {tidx} out of range",
+                            entry.path
+                        ))
+                    })?;
+                    if target.dedup_of.is_some() {
+                        return Err(TfsError::Integrity(format!(
+                            "{}: chained dedup_of target {tidx}",
+                            entry.path
+                        )));
+                    }
+                    if entry.roundtrip_mode == RoundtripMode::Strict
+                        && (entry.raw_size != target.raw_size || entry.sha256 != target.sha256)
+                    {
+                        return Err(TfsError::Integrity(format!(
+                            "{}: dedup_of metadata mismatch against '{}'",
+                            entry.path, target.path
+                        )));
+                    }
                     return Ok(());
                 }
                 let bytes = self.read_entry_bytes(idx)?;
