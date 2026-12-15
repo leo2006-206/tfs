@@ -495,10 +495,126 @@ pub fn pack_paths(
         }
     }
 
+    // Step 4: Split large / standalone files into line-aligned chunks and run transform planner in parallel
+    let mut large_jobs: Vec<LargeChunkJob> = Vec::new();
+    for idx in large_indices {
+        let data = match prepared[idx].cached_bytes.take() {
+            Some(b) => b,
+            None => fs::read(&prepared[idx].source_path)?,
+        };
+        let kind = prepared[idx].kind;
+        let is_text = kind.is_text();
+        let target = opts.large_chunk_size.max(64 * 1024);
+
+        // If multi-chunk Tabular, sniff chunk 0's header once so chunks 1..K share column names!
+        let mut multi_chunk_tab_hdr: Option<(u8, Vec<String>)> = None;
+        let mut pos = 0usize;
+        let mut line_cursor = 0u64;
+        let mut chunk_num = 0usize;
+
+        while pos < data.len() {
+            let mut end = (pos + target).min(data.len());
+            if is_text && end < data.len() {
+                if let Some(nl_rel) = memchr::memchr(b'\n', &data[end..]) {
+                    end = end + nl_rel + 1;
+                } else {
+                    end = data.len();
+                }
+            }
+            let slice = &data[pos..end];
+            let lc = if is_text {
+                count_logical_lines(slice)
+            } else {
+                0
+            };
+
+            if chunk_num == 0 && end < data.len() && kind == DetectedKind::Tabular {
+                if let Ok(Some(tr0)) = apply_transform(
+                    &slice[..slice.len().min(64 * 1024)],
+                    DetectedKind::Tabular,
+                    opts.mode,
+                    TransformPolicy::Tabular,
+                    None,
+                ) {
+                    if let Ok(tm) = parse_tabular_meta(&tr0.meta_cbor) {
+                        multi_chunk_tab_hdr = Some((tm.delimiter, tm.col_names));
+                    }
+                }
+            }
+
+            large_jobs.push(LargeChunkJob {
+                entry_idx: idx,
+                raw_offset: pos as u64,
+                raw_len: slice.len() as u64,
+                line_start: line_cursor,
+                line_count: lc,
+                kind,
+                raw_data: slice.to_vec(),
+                known_tabular_header: if chunk_num > 0 {
+                    multi_chunk_tab_hdr.clone()
+                } else {
+                    None
+                },
+            });
+            line_cursor += lc;
+            pos = end;
+            chunk_num += 1;
+        }
+    }
+
+    let codec_arc = Arc::clone(&codec);
+    let codec_opts = opts.codec_opts.clone();
+
+    let finished_large_res: Vec<Result<FinishedLargeChunk>> = large_jobs
+        .into_par_iter()
+        .map(|job| process_large_chunk(job, &*codec_arc, opts))
+        .collect();
+    let mut finished_large: Vec<FinishedLargeChunk> =
+        finished_large_res.into_iter().collect::<Result<Vec<_>>>()?;
+
+    // Step 4b: Post-transform solid coalescing for multi-file bundles.
+    // Medium single-chunk files (up to solid_block_size / 2, e.g. 1 MB) that fell back to Raw
+    // (such as verbose agent transcripts, JS/JSON bundles, or markdown trees) are coalesced
+    // into `(kind, ext)` bounded solid blocks so cross-file redundancy & dicts are preserved!
+    if !single_file_archive {
+        let coalesce_limit = (opts.solid_block_size / 2).max(opts.small_file_threshold) as u64;
+        let mut entry_chunk_counts: HashMap<usize, usize> = HashMap::new();
+        for item in &finished_large {
+            *entry_chunk_counts.entry(item.entry_idx).or_insert(0) += 1;
+        }
+
+        let mut candidate_groups: BTreeMap<(DetectedKind, String), Vec<usize>> = BTreeMap::new();
+        for item in &finished_large {
+            if item.transform == TransformKind::Raw
+                && item.raw_len <= coalesce_limit
+                && entry_chunk_counts.get(&item.entry_idx).copied() == Some(1)
+            {
+                let e = &prepared[item.entry_idx];
+                let key = (e.kind, ext_lower(&e.archive_path));
+                candidate_groups.entry(key).or_default().push(item.entry_idx);
+            }
+        }
+
+        let mut coalesced_entries: std::collections::HashSet<usize> =
+            std::collections::HashSet::new();
+        for (key, cands) in candidate_groups {
+            let existing = small_clusters.get(&key).map_or(0, Vec::len);
+            if existing + cands.len() >= 2 {
+                for idx in &cands {
+                    coalesced_entries.insert(*idx);
+                }
+                small_clusters.entry(key).or_default().extend(cands);
+            }
+        }
+        if !coalesced_entries.is_empty() {
+            finished_large.retain(|item| !coalesced_entries.contains(&item.entry_idx));
+        }
+    }
+
     let mut dict_blobs: Vec<(u32, String, Vec<u8>)> = Vec::new();
     let mut solid_jobs: Vec<SolidBlockJob> = Vec::new();
 
-    // Step 4: Build bounded solid blocks per small-file cluster (+ optional trained dict)
+    // Step 5: Build bounded solid blocks per small/coalesced cluster (+ optional trained dict)
     for ((_kind, _ext), mut indices) in small_clusters {
         indices.sort_by(|&a, &b| {
             let pa = &prepared[a].archive_path;
@@ -583,80 +699,11 @@ pub fn pack_paths(
         solid_jobs.extend(cluster_jobs);
     }
 
-    // Step 5: Split large / standalone files into line-aligned chunks
-    let mut large_jobs: Vec<LargeChunkJob> = Vec::new();
-    for idx in large_indices {
-        let data = match prepared[idx].cached_bytes.take() {
-            Some(b) => b,
-            None => fs::read(&prepared[idx].source_path)?,
-        };
-        let kind = prepared[idx].kind;
-        let is_text = kind.is_text();
-        let target = opts.large_chunk_size.max(64 * 1024);
-
-        // If multi-chunk Tabular, sniff chunk 0's header once so chunks 1..K share column names!
-        let mut multi_chunk_tab_hdr: Option<(u8, Vec<String>)> = None;
-        let mut pos = 0usize;
-        let mut line_cursor = 0u64;
-        let mut chunk_num = 0usize;
-
-        while pos < data.len() {
-            let mut end = (pos + target).min(data.len());
-            if is_text && end < data.len() {
-                if let Some(nl_rel) = memchr::memchr(b'\n', &data[end..]) {
-                    end = end + nl_rel + 1;
-                } else {
-                    end = data.len();
-                }
-            }
-            let slice = &data[pos..end];
-            let lc = if is_text {
-                count_logical_lines(slice)
-            } else {
-                0
-            };
-
-            if chunk_num == 0 && end < data.len() && kind == DetectedKind::Tabular {
-                if let Ok(Some(tr0)) = apply_transform(
-                    &slice[..slice.len().min(64 * 1024)],
-                    DetectedKind::Tabular,
-                    opts.mode,
-                    TransformPolicy::Tabular,
-                    None,
-                ) {
-                    if let Ok(tm) = parse_tabular_meta(&tr0.meta_cbor) {
-                        multi_chunk_tab_hdr = Some((tm.delimiter, tm.col_names));
-                    }
-                }
-            }
-
-            large_jobs.push(LargeChunkJob {
-                entry_idx: idx,
-                raw_offset: pos as u64,
-                raw_len: slice.len() as u64,
-                line_start: line_cursor,
-                line_count: lc,
-                kind,
-                raw_data: slice.to_vec(),
-                known_tabular_header: if chunk_num > 0 {
-                    multi_chunk_tab_hdr.clone()
-                } else {
-                    None
-                },
-            });
-            line_cursor += lc;
-            pos = end;
-            chunk_num += 1;
-        }
-    }
-
-    // Step 6: Compress small solid blocks & transform+compress large chunks in parallel!
+    // Step 6: Compress solid blocks in parallel!
     let dict_lookup: HashMap<u32, &[u8]> = dict_blobs
         .iter()
         .map(|(id, _, blob)| (*id, blob.as_slice()))
         .collect();
-    let codec_arc = Arc::clone(&codec);
-    let codec_opts = opts.codec_opts.clone();
 
     let finished_solid: Vec<Result<FinishedSolidBlock>> = solid_jobs
         .into_par_iter()
@@ -668,11 +715,6 @@ pub fn pack_paths(
                 slices: job.slices,
             })
         })
-        .collect();
-
-    let finished_large: Vec<Result<FinishedLargeChunk>> = large_jobs
-        .into_par_iter()
-        .map(|job| process_large_chunk(job, &*codec_arc, opts))
         .collect();
 
     // Step 7: Write Header -> Dicts -> Blocks -> Compressed CBOR Footer -> Trailer
@@ -746,8 +788,7 @@ pub fn pack_paths(
         }
     }
 
-    for res in finished_large {
-        let item = res?;
+    for item in finished_large {
         let base_block_id = block_descs.len() as u32;
         for blk in item.blocks {
             let block_id = block_descs.len() as u32;

@@ -201,7 +201,9 @@ fn query_tabular(
                     continue;
                 }
                 if meta.has_header && row_idx == 0 {
-                    normal_idx += 1;
+                    if meta.header_row.is_none() {
+                        normal_idx += 1;
+                    }
                     continue;
                 }
 

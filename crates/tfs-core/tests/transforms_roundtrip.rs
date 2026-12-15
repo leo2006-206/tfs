@@ -257,3 +257,133 @@ fn strict_roundtrip_all_tier_a_single_files_if_present() {
 
     let _ = fs::remove_dir_all(&td);
 }
+
+#[test]
+fn tabular_header_separated_and_semantic_preserves_fixed_dec() {
+    use tfs_core::ops::{grep_archive, GrepOptions};
+    use tfs_core::transform::col_enc::ColEncTag;
+    use tfs_core::transform::tabular::parse_tabular_meta;
+
+    let td = temp_dir("header_fixed_dec");
+    let src = td.join("prices.csv");
+    let mut raw = String::from("id,price,status\n");
+    for i in 0..500 {
+        raw.push_str(&format!("{i},{:.2},200\n", 100.00 + (i as f64) * 0.10));
+    }
+    fs::write(&src, &raw).unwrap();
+
+    let reg = Arc::new(CodecRegistry::with_builtins());
+    for (name, mode) in [
+        ("strict", RoundtripMode::Strict),
+        ("semantic", RoundtripMode::Semantic),
+    ] {
+        let out = td.join(format!("prices_{name}.tfs"));
+        pack_paths(
+            &[src.clone()],
+            &out,
+            Arc::clone(&reg),
+            &PackOptions {
+                mode,
+                transform_policy: TransformPolicy::Tabular,
+                verify_after_write: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let arc = Archive::open(&out, Arc::clone(&reg)).unwrap();
+        let chunk = &arc.entries()[0].chunks[0];
+        let meta = parse_tabular_meta(chunk.transform_meta.as_deref().unwrap()).unwrap();
+        assert_eq!(meta.header_row.as_deref(), Some(b"id,price,status".as_slice()));
+
+        let col0 = arc
+            .read_stream_bytes(chunk.streams.iter().find(|s| s.role == "col:0").unwrap())
+            .unwrap();
+        let col1 = arc
+            .read_stream_bytes(chunk.streams.iter().find(|s| s.role == "col:1").unwrap())
+            .unwrap();
+        let col2 = arc
+            .read_stream_bytes(chunk.streams.iter().find(|s| s.role == "col:2").unwrap())
+            .unwrap();
+        assert_eq!(col0[0], ColEncTag::IntDelta as u8, "{name}: col 0 should use IntDelta");
+        assert_eq!(
+            col1[0],
+            ColEncTag::FixedDecDelta as u8,
+            "{name}: col 1 should use FixedDecDelta"
+        );
+        assert_eq!(col2[0], ColEncTag::Const as u8, "{name}: col 2 should use Const");
+
+        let hits = grep_archive(
+            &arc,
+            &GrepOptions {
+                pattern: "price".to_string(),
+                fixed_string: true,
+                ignore_case: false,
+                context: 0,
+                files_with_matches: false,
+                max_matches: None,
+                globs: Vec::new(),
+                member: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(hits.matches.len(), 1);
+        assert_eq!(hits.matches[0].line_number, 1);
+    }
+
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn medium_raw_files_coalesce_into_solid_blocks_in_bundles() {
+    let td = temp_dir("coalesce_raw");
+    let dir = td.join("docs");
+    fs::create_dir_all(&dir).unwrap();
+
+    // 6 varied prose files (~90 KB each, > 64 KB threshold, < 1 MB coalesce limit) that fall back to Raw
+    let sentences = [
+        "When archiving diverse prose documents, bounded solid blocks preserve fast random access while exploiting cross-file vocabulary.",
+        "Adaptive guardrails ensure reversible transforms never regress compression ratio compared to raw byte codecs.",
+        "Columnar projection lets analytical queries skip unrelated streams without reading or decompressing unused fields.",
+        "Self-contained archives embed dictionaries, CRC32 block checksums, and a compressed CBOR catalog at EOF.",
+        "Deduplication via SHA-256 collapses identical configuration manifests across deep directory trees automatically.",
+        "Streaming pipelines can inspect slices, line counts, and literal matches directly from compressed storage.",
+    ];
+    for i in 0..6 {
+        let mut content = format!("Chapter {i}: Archival Design Notes\n\n");
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15 ^ (i as u64 * 1337);
+        while content.len() < 90_000 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let s1 = sentences[((state >> 16) as usize) % sentences.len()];
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let s2 = sentences[((state >> 16) as usize) % sentences.len()];
+            content.push_str(s1);
+            content.push(' ');
+            content.push_str(s2);
+            content.push_str("\n\n");
+        }
+        fs::write(dir.join(format!("doc_{i:02}.md")), content).unwrap();
+    }
+
+    let out = td.join("docs.tfs");
+    let reg = Arc::new(CodecRegistry::with_builtins());
+    let summary = pack_paths(
+        &[dir],
+        &out,
+        Arc::clone(&reg),
+        &PackOptions {
+            verify_after_write: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert_eq!(summary.entries, 6);
+    assert!(
+        summary.blocks <= 2,
+        "expected 6 medium ~90KB raw files (~540KB total) to coalesce into 1 solid block, got {} blocks",
+        summary.blocks
+    );
+
+    let _ = fs::remove_dir_all(&td);
+}

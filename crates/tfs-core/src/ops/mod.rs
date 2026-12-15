@@ -528,6 +528,11 @@ fn chunk_may_contain_literal(arc: &Archive, chunk: &ChunkDesc, needle: &[u8]) ->
             if memmem::find(&meta.preamble, needle).is_some() {
                 return Ok(true);
             }
+            if let Some(ref hdr) = meta.header_row {
+                if memmem::find(hdr, needle).is_some() {
+                    return Ok(true);
+                }
+            }
             for (_, raw_row) in &meta.ragged_rows {
                 if memmem::find(raw_row, needle).is_some() {
                     return Ok(true);

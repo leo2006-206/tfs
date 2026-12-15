@@ -38,6 +38,10 @@ pub struct TabularMeta {
     pub ragged_rows: Vec<(usize, Vec<u8>)>,
     #[serde(default)]
     pub semantic: bool,
+    /// Exact raw header line bytes (excluding EOL), stored outside column streams so
+    /// column-name strings never block numeric/fixed-decimal/const column encoders on chunk 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_row: Option<Vec<u8>>,
 }
 
 struct ParsedRow<'a> {
@@ -183,12 +187,64 @@ fn strip_comment_preamble(data: &[u8]) -> (&[u8], &[u8]) {
     (&data[..pos], &data[pos..])
 }
 
-/// Normalize a field in `--semantic` mode (trim insignificant decimal zeros, normalize `-0.00` -> `0`).
+/// Parse a float/decimal cell into `(scaled_value, frac_digits)` if it is a clean ASCII decimal
+/// with at most `max_scale` fractional digits (accepts optional `+`/`-`, optional `.`).
+fn parse_decimal_scaled(cell: &[u8], target_scale: u8) -> Option<i64> {
+    if cell.is_empty() || cell.first() == Some(&b'"') {
+        return None;
+    }
+    let (neg, rest) = match cell[0] {
+        b'-' => (true, &cell[1..]),
+        b'+' => (false, &cell[1..]),
+        _ => (false, cell),
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let (int_part, frac_part) = match memchr::memchr(b'.', rest) {
+        Some(dot) => (&rest[..dot], &rest[dot + 1..]),
+        None => (rest, &[][..]),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    if !int_part.iter().all(u8::is_ascii_digit) || !frac_part.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    // Trim insignificant trailing zeros in frac_part before checking target_scale
+    let mut sig_frac = frac_part;
+    while sig_frac.last() == Some(&b'0') {
+        sig_frac = &sig_frac[..sig_frac.len() - 1];
+    }
+    if sig_frac.len() > target_scale as usize {
+        return None;
+    }
+    let int_val: i64 = if int_part.is_empty() {
+        0
+    } else {
+        std::str::from_utf8(int_part).ok()?.parse().ok()?
+    };
+    let mult = 10i64.checked_pow(target_scale as u32)?;
+    let mut frac_val: i64 = 0;
+    for &b in sig_frac {
+        frac_val = frac_val.checked_mul(10)?.checked_add((b - b'0') as i64)?;
+    }
+    for _ in sig_frac.len()..(target_scale as usize) {
+        frac_val = frac_val.checked_mul(10)?;
+    }
+    let mag = int_val.checked_mul(mult)?.checked_add(frac_val)?;
+    if neg && mag != 0 {
+        mag.checked_neg()
+    } else {
+        Some(mag)
+    }
+}
+
+/// Normalize a single cell in `--semantic` mode (for non-fixed-scale columns).
 fn semantic_normalize_cell(cell: &[u8]) -> Option<Vec<u8>> {
     if cell.is_empty() || cell.first() == Some(&b'"') {
         return None;
     }
-    // Check if float-like
     if memchr::memchr(b'.', cell).is_some()
         && cell
             .iter()
@@ -200,9 +256,7 @@ fn semantic_normalize_cell(cell: &[u8]) -> Option<Vec<u8>> {
                     let norm = if v == 0.0 {
                         "0".to_string()
                     } else {
-                        // Trim trailing zeros while preserving exact IEEE754 value
-                        let raw = format!("{v}");
-                        raw
+                        format!("{v}")
                     };
                     if norm.as_bytes() != cell {
                         return Some(norm.into_bytes());
@@ -212,6 +266,103 @@ fn semantic_normalize_cell(cell: &[u8]) -> Option<Vec<u8>> {
         }
     }
     None
+}
+
+/// Apply `--semantic` normalization to one data column while preserving (or harmonizing)
+/// fixed-scale decimal columns so `FixedDecDelta` stays active instead of regressing.
+fn semantic_normalize_column(
+    col: &[&[u8]],
+    owned_store: &mut Vec<Vec<u8>>,
+) -> Vec<Option<usize>> {
+    let n = col.len();
+    let mut overrides: Vec<Option<usize>> = vec![None; n];
+    if n == 0 {
+        return overrides;
+    }
+
+    // Probe up to 256 evenly spaced cells to see if this is a fixed-decimal column
+    let sample_n = n.min(256);
+    let step = (n / sample_n).max(1);
+    let mut saw_dot = false;
+    let mut max_sig_scale = 0u8;
+    let mut max_raw_scale = 0u8;
+    let mut all_dec_candidate = true;
+
+    for i in (0..n).step_by(step).take(sample_n) {
+        let cell = col[i];
+        if cell.is_empty() || cell.first() == Some(&b'"') {
+            all_dec_candidate = false;
+            break;
+        }
+        let rest = match cell[0] {
+            b'-' | b'+' => &cell[1..],
+            _ => cell,
+        };
+        if rest.is_empty() {
+            all_dec_candidate = false;
+            break;
+        }
+        if let Some(dot) = memchr::memchr(b'.', rest) {
+            saw_dot = true;
+            let int_p = &rest[..dot];
+            let frac_p = &rest[dot + 1..];
+            if !int_p.iter().all(u8::is_ascii_digit)
+                || !frac_p.iter().all(u8::is_ascii_digit)
+                || frac_p.len() > 9
+            {
+                all_dec_candidate = false;
+                break;
+            }
+            max_raw_scale = max_raw_scale.max(frac_p.len() as u8);
+            let mut sig = frac_p;
+            while sig.last() == Some(&b'0') {
+                sig = &sig[..sig.len() - 1];
+            }
+            max_sig_scale = max_sig_scale.max(sig.len() as u8);
+        } else if !rest.iter().all(u8::is_ascii_digit) {
+            all_dec_candidate = false;
+            break;
+        }
+    }
+
+    // If it's a fixed-scale decimal column, normalize to uniform scale `target_scale`
+    // (preserving existing scale if uniform, or harmonizing to `max_sig_scale` if <= 6)
+    if all_dec_candidate && saw_dot && max_sig_scale > 0 && max_raw_scale <= 9 {
+        let target_scale = max_sig_scale.max(if max_raw_scale <= 6 { max_raw_scale } else { max_sig_scale });
+        let mut parsed_all = Vec::with_capacity(n);
+        let mut ok = true;
+        for &cell in col {
+            if let Some(v) = parse_decimal_scaled(cell, target_scale) {
+                parsed_all.push(v);
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            let mut tmp = Vec::with_capacity(32);
+            for (i, (&cell, v)) in col.iter().zip(parsed_all.into_iter()).enumerate() {
+                tmp.clear();
+                crate::transform::col_enc::format_canonical_fixed_dec(v, target_scale, &mut tmp);
+                if tmp.as_slice() != cell {
+                    let idx = owned_store.len();
+                    owned_store.push(tmp.clone());
+                    overrides[i] = Some(idx);
+                }
+            }
+            return overrides;
+        }
+    }
+
+    // Fallback: cell-wise float normalization (for non-fixed-scale or mixed columns)
+    for (i, &cell) in col.iter().enumerate() {
+        if let Some(norm) = semantic_normalize_cell(cell) {
+            let idx = owned_store.len();
+            owned_store.push(norm);
+            overrides[i] = Some(idx);
+        }
+    }
+    overrides
 }
 
 /// Encode a CSV/TSV chunk into columnar streams.
@@ -281,30 +432,26 @@ pub fn encode_tabular(
 
     let mut non_default_eols = Vec::new();
     let mut ragged_rows = Vec::new();
+    let header_row = if has_header {
+        Some(rows[0].raw_line.to_vec())
+    } else {
+        None
+    };
     let mut cols: Vec<Vec<&[u8]>> = vec![Vec::with_capacity(num_rows); num_cols];
-    let mut owned_sem_cells: Vec<Vec<u8>> = Vec::new();
-    let mut sem_positions: Vec<(usize, usize, usize)> = Vec::new(); // (col, row_in_col, owned_idx)
 
     for (rel_idx, row) in rows[data_start_row..].iter().enumerate() {
         if mode == RoundtripMode::Strict && row.eol != default_eol {
             non_default_eols.push((rel_idx, row.eol));
         }
+        if has_header && rel_idx == 0 {
+            // Header row is stored verbatim in `TabularMeta::header_row` instead of column streams.
+            continue;
+        }
         if row.fields.len() != num_cols {
             ragged_rows.push((rel_idx, row.raw_line.to_vec()));
             continue;
         }
-        let is_header_row = has_header && rel_idx == 0;
         for (c, &cell) in row.fields.iter().enumerate() {
-            if mode == RoundtripMode::Semantic && !is_header_row {
-                if let Some(norm) = semantic_normalize_cell(cell) {
-                    let oidx = owned_sem_cells.len();
-                    owned_sem_cells.push(norm);
-                    let r_in_c = cols[c].len();
-                    cols[c].push(b""); // placeholder replaced below
-                    sem_positions.push((c, r_in_c, oidx));
-                    continue;
-                }
-            }
             cols[c].push(cell);
         }
     }
@@ -314,9 +461,21 @@ pub fn encode_tabular(
         return Ok(None);
     }
 
-    // Patch semantic normalized slice references
-    for (c, r_in_c, oidx) in sem_positions {
-        cols[c][r_in_c] = owned_sem_cells[oidx].as_slice();
+    // In `--semantic` mode, normalize per-column while preserving fixed-decimal scale
+    let mut owned_sem_cells: Vec<Vec<u8>> = Vec::new();
+    let mut sem_overrides: Vec<Vec<Option<usize>>> = Vec::new();
+    if mode == RoundtripMode::Semantic {
+        sem_overrides.reserve(num_cols);
+        for col in &cols {
+            sem_overrides.push(semantic_normalize_column(col, &mut owned_sem_cells));
+        }
+        for (c, ovs) in sem_overrides.into_iter().enumerate() {
+            for (r_in_c, opt_idx) in ovs.into_iter().enumerate() {
+                if let Some(oidx) = opt_idx {
+                    cols[c][r_in_c] = owned_sem_cells[oidx].as_slice();
+                }
+            }
+        }
     }
 
     // Encode each column independently (enables Milestone 4 column pruning!)
@@ -336,6 +495,7 @@ pub fn encode_tabular(
         non_default_eols,
         ragged_rows,
         semantic: mode == RoundtripMode::Semantic,
+        header_row,
     };
 
     let mut meta_cbor = Vec::new();
@@ -382,6 +542,14 @@ pub fn decode_tabular(meta_cbor: &[u8], col_streams: &[&[u8]]) -> Result<Vec<u8>
         } else {
             meta.default_eol
         };
+
+        if row_idx == 0 {
+            if let Some(ref hdr) = meta.header_row {
+                out.extend_from_slice(hdr);
+                out.extend_from_slice(eol.bytes());
+                continue;
+            }
+        }
 
         if ragged_pos < meta.ragged_rows.len() && meta.ragged_rows[ragged_pos].0 == row_idx {
             out.extend_from_slice(&meta.ragged_rows[ragged_pos].1);
