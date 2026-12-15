@@ -1419,6 +1419,115 @@ fn u9_pack_dir_basename_collision_and_dot_prefix() {
     let _ = fs::remove_dir_all(&td);
 }
 
+// ============================================================================
+// AGENT UX ENHANCEMENTS: help --json, E_* ERROR CODES, --max-bytes HINTS, VERIFY DIAGNOSTICS
+// ============================================================================
+
+#[test]
+fn agent_ux_help_json_error_codes_max_bytes_hints_and_verify_diagnostics() {
+    let td = temp_dir("agent_ux");
+
+    // 1. `tfs help --json` and `tfs help <topic>`
+    let hj = Command::new(tfs_bin()).args(["help", "--json"]).output().unwrap();
+    assert!(hj.status.success(), "help --json failed: {}", String::from_utf8_lossy(&hj.stderr));
+    let schema: serde_json::Value = serde_json::from_slice(&hj.stdout).unwrap();
+    assert_eq!(schema["name"], "tfs");
+    assert!(schema["commands"].as_array().unwrap().len() >= 13);
+    assert!(schema["error_codes"]["E_EXISTS"].is_string());
+    assert!(schema["error_codes"]["E_CORRUPT"].is_string());
+
+    let ht = Command::new(tfs_bin()).args(["help", "query"]).output().unwrap();
+    assert!(ht.status.success());
+    assert!(String::from_utf8(ht.stdout).unwrap().contains("TOPIC: query"));
+
+    let hcmd = Command::new(tfs_bin()).args(["help", "pack", "--json"]).output().unwrap();
+    assert!(hcmd.status.success());
+    let pack_schema: serde_json::Value = serde_json::from_slice(&hcmd.stdout).unwrap();
+    assert_eq!(pack_schema["name"], "pack");
+
+    // 2. Structured error codes + hints (text & --json stderr)
+    let src = td.join("important.log");
+    let arc = td.join("important.tfs");
+    let dest = td.join("out");
+    fs::create_dir_all(&dest).unwrap();
+    fs::write(&src, "éééééééééé\nline2\nline3\n").unwrap();
+    fs::write(dest.join("important.log"), b"existing").unwrap();
+
+    assert!(Command::new(tfs_bin())
+        .args(["pack", src.to_str().unwrap(), "-o", arc.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+
+    let err_txt = Command::new(tfs_bin())
+        .args(["unpack", arc.to_str().unwrap(), "-o", dest.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!err_txt.status.success());
+    let stderr_txt = String::from_utf8(err_txt.stderr).unwrap();
+    assert!(stderr_txt.contains("Error [E_EXISTS]:"), "missing E_EXISTS code: {stderr_txt}");
+    assert!(stderr_txt.contains("Hint:"), "missing Hint line: {stderr_txt}");
+
+    let err_json = Command::new(tfs_bin())
+        .args(["unpack", arc.to_str().unwrap(), "-o", dest.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(!err_json.status.success());
+    let ej: serde_json::Value = serde_json::from_slice(&err_json.stderr).unwrap();
+    assert_eq!(ej["type"], "error");
+    assert_eq!(ej["code"], "E_EXISTS");
+    assert!(ej["hint"].as_str().unwrap().contains("--force"));
+
+    // 3. `--max-bytes` UTF-8 safety on `cat` + stderr continuation hints (only when truncated!)
+    let cat_trunc = Command::new(tfs_bin())
+        .args(["--max-bytes", "5", "cat", arc.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(cat_trunc.status.success());
+    assert!(std::str::from_utf8(&cat_trunc.stdout).is_ok(), "cat split UTF-8!");
+    assert!(cat_trunc.stdout.len() <= 5);
+    let cat_err = String::from_utf8(cat_trunc.stderr).unwrap();
+    assert!(cat_err.contains("stdout truncated") && cat_err.contains("tfs slice"), "missing cat hint: {cat_err}");
+
+    let cat_full = Command::new(tfs_bin())
+        .args(["--max-bytes", "4096", "cat", arc.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(cat_full.status.success());
+    assert!(cat_full.stderr.is_empty(), "unexpected hint when not truncated: {:?}", String::from_utf8_lossy(&cat_full.stderr));
+
+    // 4. Richer `tfs verify` diagnostics: bit-flip payload block -> offset + affected_entries
+    let mut raw = fs::read(&arc).unwrap();
+    raw[20] ^= 0xFF; // flip byte inside block 0 (starts at offset 16)
+    fs::write(&arc, &raw).unwrap();
+
+    let ver_txt = Command::new(tfs_bin())
+        .args(["verify", arc.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!ver_txt.status.success());
+    let vt_err = String::from_utf8(ver_txt.stderr).unwrap();
+    assert!(vt_err.contains("E_CORRUPT"), "expected E_CORRUPT: {vt_err}");
+    assert!(vt_err.contains("offset 16.."), "expected byte offset range: {vt_err}");
+    assert!(vt_err.contains("important.log"), "expected affected entry path: {vt_err}");
+
+    let ver_json = Command::new(tfs_bin())
+        .args(["verify", arc.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(!ver_json.status.success());
+    let vj: serde_json::Value = serde_json::from_slice(&ver_json.stdout).unwrap();
+    assert_eq!(vj["ok"], false);
+    assert_eq!(vj["code"], "E_CORRUPT");
+    let iss = &vj["issues"][0];
+    assert_eq!(iss["kind"], "block");
+    assert_eq!(iss["id"], 0);
+    assert_eq!(iss["offset"], 16);
+    assert_eq!(iss["affected_entries"], serde_json::json!(["important.log"]));
+
+    let _ = fs::remove_dir_all(&td);
+}
+
 // Keep BTreeMap import used cleanly if needed
 #[allow(dead_code)]
 fn _dummy(_m: BTreeMap<String, String>) {}

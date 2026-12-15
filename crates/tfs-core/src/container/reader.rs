@@ -434,96 +434,305 @@ impl Archive {
         Ok(out)
     }
 
-    /// Verify every dictionary CRC32, every block CRC32, and every entry's SHA-256 digest.
-    pub fn verify(&self) -> Result<VerifyReport> {
+    /// Find all archive entry paths (including `dedup_of` aliases) that depend on `block_id`.
+    pub fn entries_affected_by_block(&self, block_id: u32) -> Vec<String> {
+        let mut primary_hit = std::collections::HashSet::<usize>::new();
+        for (idx, entry) in self.catalog.entries.iter().enumerate() {
+            if entry.dedup_of.is_none()
+                && entry
+                    .chunks
+                    .iter()
+                    .any(|c| c.streams.iter().any(|s| s.block_id == block_id))
+            {
+                primary_hit.insert(idx);
+            }
+        }
+        let mut out = Vec::new();
+        for (idx, entry) in self.catalog.entries.iter().enumerate() {
+            let hit = match entry.dedup_of {
+                Some(t) => primary_hit.contains(&(t as usize)),
+                None => primary_hit.contains(&idx),
+            };
+            if hit {
+                out.push(entry.path.clone());
+            }
+        }
+        out
+    }
+
+    /// Find all archive entry paths that depend on `dict_id`.
+    pub fn entries_affected_by_dict(&self, dict_id: u32) -> Vec<String> {
+        let mut bad_blocks = std::collections::HashSet::<u32>::new();
+        for blk in &self.catalog.blocks {
+            if blk.dict_id == Some(dict_id) {
+                bad_blocks.insert(blk.block_id);
+            }
+        }
+        let mut primary_hit = std::collections::HashSet::<usize>::new();
+        for (idx, entry) in self.catalog.entries.iter().enumerate() {
+            if entry.dedup_of.is_none()
+                && entry
+                    .chunks
+                    .iter()
+                    .any(|c| c.streams.iter().any(|s| bad_blocks.contains(&s.block_id)))
+            {
+                primary_hit.insert(idx);
+            }
+        }
+        let mut out = Vec::new();
+        for (idx, entry) in self.catalog.entries.iter().enumerate() {
+            let hit = match entry.dedup_of {
+                Some(t) => primary_hit.contains(&(t as usize)),
+                None => primary_hit.contains(&idx),
+            };
+            if hit {
+                out.push(entry.path.clone());
+            }
+        }
+        out
+    }
+
+    /// Verify every dictionary CRC32, every block CRC32, and every entry's SHA-256 digest,
+    /// collecting detailed diagnostic issues (block/dict IDs, archive byte offsets, and affected entry paths).
+    pub fn verify_detailed(&self) -> VerifyReport {
+        let mut issues: Vec<VerifyIssue> = Vec::new();
+        let mut bad_blocks = std::collections::HashSet::<u32>::new();
+
         // 0. Explicitly verify all dictionaries (even if unreferenced by blocks)
         for dict in &self.catalog.dicts {
-            self.load_dict(dict.dict_id)?;
+            if let Err(e) = self.load_dict(dict.dict_id) {
+                let affected = self.entries_affected_by_dict(dict.dict_id);
+                for blk in &self.catalog.blocks {
+                    if blk.dict_id == Some(dict.dict_id) {
+                        bad_blocks.insert(blk.block_id);
+                    }
+                }
+                issues.push(VerifyIssue {
+                    kind: "dict".to_string(),
+                    id: Some(dict.dict_id),
+                    offset: Some(dict.offset),
+                    len: Some(dict.len as u64),
+                    message: e.to_string(),
+                    affected_entries: affected,
+                });
+            }
         }
 
         // 1. Verify all physical blocks can be read, pass CRC32, and decompress cleanly
-        let block_results: Vec<Result<()>> = (0..self.catalog.blocks.len() as u32)
+        let block_checks: Vec<Option<(u32, VerifyIssue)>> = (0..self.catalog.blocks.len() as u32)
             .into_par_iter()
             .map(|bid| {
-                self.read_block(bid)?;
-                Ok(())
+                if bad_blocks.contains(&bid) {
+                    return None;
+                }
+                match self.read_block(bid) {
+                    Ok(_) => None,
+                    Err(e) => {
+                        let desc = &self.catalog.blocks[bid as usize];
+                        Some((
+                            bid,
+                            VerifyIssue {
+                                kind: "block".to_string(),
+                                id: Some(bid),
+                                offset: Some(desc.offset),
+                                len: Some(desc.comp_len),
+                                message: e.to_string(),
+                                affected_entries: self.entries_affected_by_block(bid),
+                            },
+                        ))
+                    }
+                }
             })
             .collect();
-        for r in block_results {
-            r?;
+        for item in block_checks.into_iter().flatten() {
+            bad_blocks.insert(item.0);
+            issues.push(item.1);
         }
 
         // 2. Verify SHA-256 of every strict entry and integrity of all dedup_of pointers
-        let entry_results: Vec<Result<()>> = (0..self.catalog.entries.len())
+        let entry_checks: Vec<Option<VerifyIssue>> = (0..self.catalog.entries.len())
             .into_par_iter()
             .map(|idx| {
                 let entry = &self.catalog.entries[idx];
                 if let Some(target_u32) = entry.dedup_of {
                     let tidx = target_u32 as usize;
                     if tidx == idx {
-                        return Err(TfsError::Integrity(format!(
-                            "{}: self-referential dedup_of",
-                            entry.path
-                        )));
+                        return Some(VerifyIssue {
+                            kind: "entry".to_string(),
+                            id: Some(idx as u32),
+                            offset: None,
+                            len: Some(entry.raw_size),
+                            message: format!("{}: self-referential dedup_of", entry.path),
+                            affected_entries: vec![entry.path.clone()],
+                        });
                     }
-                    let target = self.catalog.entries.get(tidx).ok_or_else(|| {
-                        TfsError::Integrity(format!(
-                            "{}: dedup_of target {tidx} out of range",
-                            entry.path
-                        ))
-                    })?;
+                    let Some(target) = self.catalog.entries.get(tidx) else {
+                        return Some(VerifyIssue {
+                            kind: "entry".to_string(),
+                            id: Some(idx as u32),
+                            offset: None,
+                            len: Some(entry.raw_size),
+                            message: format!("{}: dedup_of target {tidx} out of range", entry.path),
+                            affected_entries: vec![entry.path.clone()],
+                        });
+                    };
                     if target.dedup_of.is_some() {
-                        return Err(TfsError::Integrity(format!(
-                            "{}: chained dedup_of target {tidx}",
-                            entry.path
-                        )));
+                        return Some(VerifyIssue {
+                            kind: "entry".to_string(),
+                            id: Some(idx as u32),
+                            offset: None,
+                            len: Some(entry.raw_size),
+                            message: format!("{}: chained dedup_of target {tidx}", entry.path),
+                            affected_entries: vec![entry.path.clone()],
+                        });
                     }
                     if entry.roundtrip_mode == RoundtripMode::Strict
                         && (entry.raw_size != target.raw_size || entry.sha256 != target.sha256)
                     {
-                        return Err(TfsError::Integrity(format!(
-                            "{}: dedup_of metadata mismatch against '{}'",
-                            entry.path, target.path
-                        )));
+                        return Some(VerifyIssue {
+                            kind: "entry".to_string(),
+                            id: Some(idx as u32),
+                            offset: None,
+                            len: Some(entry.raw_size),
+                            message: format!(
+                                "{}: dedup_of metadata mismatch against '{}'",
+                                entry.path, target.path
+                            ),
+                            affected_entries: vec![entry.path.clone()],
+                        });
                     }
-                    return Ok(());
+                    return None;
                 }
-                let bytes = self.read_entry_bytes(idx)?;
+
+                // Skip entries whose backing block already failed above (already listed in affected_entries)
+                if entry
+                    .chunks
+                    .iter()
+                    .any(|c| c.streams.iter().any(|s| bad_blocks.contains(&s.block_id)))
+                {
+                    return None;
+                }
+
+                let bytes = match self.read_entry_bytes(idx) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        return Some(VerifyIssue {
+                            kind: "entry".to_string(),
+                            id: Some(idx as u32),
+                            offset: None,
+                            len: Some(entry.raw_size),
+                            message: format!("{}: {e}", entry.path),
+                            affected_entries: vec![entry.path.clone()],
+                        });
+                    }
+                };
                 if entry.roundtrip_mode == RoundtripMode::Strict {
                     if bytes.len() as u64 != entry.raw_size {
-                        return Err(TfsError::Integrity(format!(
-                            "{}: size mismatch (expected {}, got {})",
-                            entry.path,
-                            entry.raw_size,
-                            bytes.len()
-                        )));
+                        return Some(VerifyIssue {
+                            kind: "entry".to_string(),
+                            id: Some(idx as u32),
+                            offset: None,
+                            len: Some(entry.raw_size),
+                            message: format!(
+                                "{}: size mismatch (expected {}, got {})",
+                                entry.path,
+                                entry.raw_size,
+                                bytes.len()
+                            ),
+                            affected_entries: vec![entry.path.clone()],
+                        });
                     }
                     let mut hasher = Sha256::new();
                     hasher.update(&bytes);
                     let got: [u8; 32] = hasher.finalize().into();
                     if got != entry.sha256 {
-                        return Err(TfsError::Integrity(format!(
-                            "{}: SHA-256 mismatch (expected {}, got {})",
-                            entry.path,
-                            sha256_hex(&entry.sha256),
-                            sha256_hex(&got)
-                        )));
+                        return Some(VerifyIssue {
+                            kind: "entry".to_string(),
+                            id: Some(idx as u32),
+                            offset: None,
+                            len: Some(entry.raw_size),
+                            message: format!(
+                                "{}: SHA-256 mismatch (expected {}, got {})",
+                                entry.path,
+                                sha256_hex(&entry.sha256),
+                                sha256_hex(&got)
+                            ),
+                            affected_entries: vec![entry.path.clone()],
+                        });
                     }
                 }
-                Ok(())
+                None
             })
             .collect();
-        for r in entry_results {
-            r?;
+        for issue in entry_checks.into_iter().flatten() {
+            issues.push(issue);
         }
 
-        Ok(VerifyReport {
+        let ok = issues.is_empty();
+        VerifyReport {
             entries_checked: self.catalog.entries.len(),
             blocks_checked: self.catalog.blocks.len(),
             dicts_checked: self.catalog.dicts.len(),
-            ok: true,
-        })
+            ok,
+            issues,
+        }
     }
+
+    /// Verify every dictionary CRC32, every block CRC32, and every entry's SHA-256 digest.
+    pub fn verify(&self) -> Result<VerifyReport> {
+        let rep = self.verify_detailed();
+        if rep.ok {
+            Ok(rep)
+        } else {
+            Err(TfsError::Integrity(format_verify_issues(&rep.issues)))
+        }
+    }
+}
+
+fn format_affected_entries(entries: &[String]) -> String {
+    if entries.is_empty() {
+        return String::new();
+    }
+    const SHOW: usize = 5;
+    if entries.len() <= SHOW {
+        format!("; affected: {}", entries.join(", "))
+    } else {
+        format!(
+            "; affected: {} (+{} more)",
+            entries[..SHOW].join(", "),
+            entries.len() - SHOW
+        )
+    }
+}
+
+pub fn format_verify_issues(issues: &[VerifyIssue]) -> String {
+    issues
+        .iter()
+        .map(|iss| {
+            let loc = match (iss.offset, iss.len) {
+                (Some(off), Some(len)) => format!(" [offset {off}..{}]", off.saturating_add(len)),
+                (Some(off), None) => format!(" [offset {off}]"),
+                _ => String::new(),
+            };
+            let aff = format_affected_entries(&iss.affected_entries);
+            format!("{}{loc}{aff}", iss.message)
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VerifyIssue {
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub len: Option<u64>,
+    pub message: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub affected_entries: Vec<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -532,4 +741,6 @@ pub struct VerifyReport {
     pub blocks_checked: usize,
     pub dicts_checked: usize,
     pub ok: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<VerifyIssue>,
 }

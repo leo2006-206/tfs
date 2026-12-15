@@ -501,12 +501,18 @@ pub fn unpack_entry_to_file(
 }
 
 /// Write an entry's raw bytes directly to `writer` (chunk-by-chunk, bounded optionally by `max_bytes`).
+/// For text entries, truncation backs up to a valid UTF-8 character boundary.
 pub fn cat_entry<W: Write>(
     arc: &Archive,
     entry_idx: usize,
     mut writer: W,
     max_bytes: Option<usize>,
 ) -> Result<u64> {
+    let is_text = arc
+        .entries()
+        .get(entry_idx)
+        .map(|e| e.kind.is_text())
+        .unwrap_or(false);
     let chunks = arc.entry_chunks(entry_idx)?;
     let mut written = 0u64;
     for chunk in chunks {
@@ -516,7 +522,13 @@ pub fn cat_entry<W: Write>(
             if rem == 0 {
                 break;
             }
-            let take = data.len().min(rem);
+            let mut take = data.len().min(rem);
+            if is_text && take < data.len() {
+                // Back up to UTF-8 codepoint boundary so bounded text output never splits a char
+                while take > 0 && (data[take] & 0b1100_0000) == 0b1000_0000 {
+                    take -= 1;
+                }
+            }
             writer.write_all(&data[..take])?;
             written += take as u64;
             if take < data.len() {

@@ -8,7 +8,8 @@ pub mod transform;
 
 pub use codec::{ByteCodec, CodecOptions, CodecRegistry};
 pub use container::{
-    Archive, MemoryInput, PackOptions, PackSummary, RoundtripMode, TransformKind, VerifyReport,
+    Archive, MemoryInput, PackOptions, PackSummary, RoundtripMode, TransformKind, VerifyIssue,
+    VerifyReport,
 };
 pub use error::{Result, TfsError};
 pub use query::{

@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
-use clap::{Args, Parser, Subcommand, ValueEnum};
-use tfs_core::container::{pack_paths, pack_paths_and_memory};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use tfs_core::container::{format_verify_issues, pack_paths, pack_paths_and_memory};
 use tfs_core::ops::{
     archive_info, cat_entry, find_entries, grep_archive, head_lines, slice_lines, tail_lines,
     unpack_archive_with_options, unpack_entry_to_file, wc_entries, ArchiveInfo, FindFilter,
@@ -16,15 +16,16 @@ use tfs_core::ops::{
 };
 use tfs_core::{
     inspect_schema, query_entry, Archive, CodecOptions, CodecRegistry, DetectedKind, EntrySchema,
-    MemoryInput, PackOptions, QueryOptions, RoundtripMode, TransformPolicy,
+    MemoryInput, PackOptions, QueryOptions, RoundtripMode, TfsError, TransformPolicy,
 };
 
 #[derive(Parser)]
 #[command(
     name = "tfs",
     version,
+    disable_help_subcommand = true,
     about = "Text Files Saver — format-aware compression & querying for text and structured data",
-    after_help = "PIPING:\n  Like `zstd -dc | <tool>`, you can stream any archive member directly into external\n  shell tools with `tfs cat`:\n    tfs cat app.log.tfs | rg ERROR\n    tfs cat bundle.tfs:data/events.jsonl | jq '.type'\n    tfs query data.csv.tfs --select id,latency_ms --format csv | awk -F, '...'"
+    after_help = "DISCOVERY & PIPING:\n  Run `tfs help --json` for the complete machine-readable CLI command & flag schema.\n  Run `tfs help <topic>` for curated guides: query, json, globs, transforms, exit-codes.\n  Stream any archive member into external tools with `tfs cat`:\n    tfs cat app.log.tfs | rg ERROR\n    tfs cat bundle.tfs:data/events.jsonl | jq '.type'\n    tfs query data.csv.tfs --select id,latency_ms --format csv | awk -F, '...'"
 )]
 struct Cli {
     /// Emit machine-readable JSON output where supported
@@ -389,6 +390,12 @@ enum Commands {
         #[arg(long)]
         stats: bool,
     },
+
+    /// Show built-in documentation, a subcommand/topic guide, or the full CLI schema with `--json`
+    Help {
+        /// Optional subcommand name or topic (`query`, `json`, `globs`, `transforms`, `exit-codes`)
+        topic: Option<String>,
+    },
 }
 
 /// Split `archive.tfs:member/path` into `(archive_path, Some("member/path"))`,
@@ -537,6 +544,14 @@ fn write_text_bounded(text: &str, max_bytes: Option<usize>) -> Result<()> {
     };
     stdout.write_all(slice.as_bytes())?;
     stdout.flush()?;
+    if max_bytes.is_some() && slice.len() < text.len() {
+        let _ = writeln!(
+            io::stderr(),
+            "[tfs: stdout truncated at {}/{} bytes (--max-bytes); narrow with -g/--limit/-m or page with `tfs slice`]",
+            slice.len(),
+            text.len()
+        );
+    }
     Ok(())
 }
 
@@ -698,6 +713,7 @@ fn print_lines_bounded(
     line_numbers: bool,
     as_json: bool,
     max_bytes: Option<usize>,
+    target_hint: &str,
 ) -> Result<()> {
     if as_json {
         let items: Vec<serde_json::Value> = lines
@@ -707,6 +723,8 @@ fn print_lines_bounded(
         return write_json_bounded(&serde_json::json!({"lines": items}), max_bytes);
     }
     let mut written = 0usize;
+    let mut truncated = false;
+    let mut last_line_no = 0u64;
     let mut stdout = io::stdout().lock();
     for (no, text) in lines {
         let formatted = if line_numbers {
@@ -720,14 +738,31 @@ fn print_lines_bounded(
                 if rem > 0 {
                     let safe = truncate_utf8(&formatted, rem);
                     stdout.write_all(safe.as_bytes())?;
+                    written += safe.len();
                 }
+                truncated = true;
                 break;
             }
         }
         stdout.write_all(formatted.as_bytes())?;
         written += formatted.len();
+        last_line_no = *no;
     }
     stdout.flush()?;
+    if truncated {
+        if last_line_no > 0 {
+            let _ = writeln!(
+                io::stderr(),
+                "[tfs: stdout truncated at {written} bytes (--max-bytes) after line {last_line_no}; resume with `tfs slice -L {}: {target_hint}`]",
+                last_line_no + 1
+            );
+        } else {
+            let _ = writeln!(
+                io::stderr(),
+                "[tfs: stdout truncated at {written} bytes (--max-bytes); increase --max-bytes or use `tfs slice -L START:END {target_hint}`]"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -806,14 +841,248 @@ fn is_broken_pipe(err: &anyhow::Error) -> bool {
     false
 }
 
+fn arg_to_schema_json(arg: &clap::Arg) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("id".into(), serde_json::json!(arg.get_id().as_str()));
+    obj.insert("positional".into(), serde_json::json!(arg.is_positional()));
+    if let Some(s) = arg.get_short() {
+        obj.insert("short".into(), serde_json::json!(format!("-{s}")));
+    }
+    if let Some(l) = arg.get_long() {
+        obj.insert("long".into(), serde_json::json!(format!("--{l}")));
+    }
+    obj.insert("required".into(), serde_json::json!(arg.is_required_set()));
+    let action = arg.get_action();
+    let is_flag = matches!(
+        action,
+        clap::ArgAction::SetTrue | clap::ArgAction::SetFalse | clap::ArgAction::Count
+    );
+    obj.insert("takes_value".into(), serde_json::json!(!is_flag));
+    let multiple = matches!(action, clap::ArgAction::Append)
+        || arg.get_num_args().is_some_and(|r| r.max_values() > 1);
+    if multiple {
+        obj.insert("multiple".into(), serde_json::json!(true));
+    }
+    let defaults: Vec<String> = arg
+        .get_default_values()
+        .iter()
+        .map(|v| v.to_string_lossy().into_owned())
+        .collect();
+    if !defaults.is_empty() {
+        obj.insert("default".into(), serde_json::json!(defaults));
+    }
+    let possible: Vec<String> = arg
+        .get_possible_values()
+        .into_iter()
+        .filter(|pv| !pv.is_hide_set())
+        .map(|pv| pv.get_name().to_string())
+        .collect();
+    if !possible.is_empty() {
+        obj.insert("possible_values".into(), serde_json::json!(possible));
+    }
+    if let Some(h) = arg.get_help() {
+        obj.insert("help".into(), serde_json::json!(h.to_string()));
+    }
+    serde_json::Value::Object(obj)
+}
+
+fn cli_schema_json() -> serde_json::Value {
+    let cmd = Cli::command();
+    let global_options: Vec<serde_json::Value> = cmd
+        .get_arguments()
+        .filter(|a| a.get_id() != "help" && a.get_id() != "version")
+        .map(arg_to_schema_json)
+        .collect();
+    let commands: Vec<serde_json::Value> = cmd
+        .get_subcommands()
+        .map(|sc| {
+            let aliases: Vec<&str> = sc.get_visible_aliases().collect();
+            let args: Vec<serde_json::Value> = sc
+                .get_arguments()
+                .filter(|a| {
+                    a.get_id() != "help"
+                        && a.get_id() != "version"
+                        && !a.is_global_set()
+                })
+                .map(arg_to_schema_json)
+                .collect();
+            let mut m = serde_json::Map::new();
+            m.insert("name".into(), serde_json::json!(sc.get_name()));
+            if !aliases.is_empty() {
+                m.insert("aliases".into(), serde_json::json!(aliases));
+            }
+            if let Some(about) = sc.get_about() {
+                m.insert("about".into(), serde_json::json!(about.to_string()));
+            }
+            m.insert("args".into(), serde_json::json!(args));
+            serde_json::Value::Object(m)
+        })
+        .collect();
+
+    serde_json::json!({
+        "name": cmd.get_name(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "about": cmd.get_about().map(|a| a.to_string()).unwrap_or_default(),
+        "addressing": {
+            "single_file_archive": "file.tfs",
+            "bundle_member": "bundle.tfs:path/inside/archive",
+            "stdin_pack": "tfs pack - -o out.tfs [--name NAME]"
+        },
+        "global_options": global_options,
+        "commands": commands,
+        "help_topics": ["query", "json", "globs", "transforms", "exit-codes"],
+        "error_codes": {
+            "E_EXISTS": "Target already exists (pass --force / -f on unpack)",
+            "E_CORRUPT": "CRC32, decompression, or SHA-256 integrity failure",
+            "E_NOT_FOUND": "File, archive, or member path not found",
+            "E_CODEC": "Unknown codec ID or codec compression/decompression error",
+            "E_FORMAT": "Invalid or unsafe .tfs archive structure or path",
+            "E_QUERY": "Invalid --where expression, unknown column, or unsupported entry kind",
+            "E_PERMISSION": "OS permission denied",
+            "E_IO": "General filesystem or pipe I/O error",
+            "E_INVALID_ARGS": "Conflicting or invalid CLI flags/arguments"
+        },
+        "exit_codes": {
+            "0": "Success (for grep: >= 1 match found)",
+            "1": "General failure (for grep: 0 matches found)",
+            "2": "CLI usage/argument error (for grep: runtime or regex error)"
+        }
+    })
+}
+
+fn help_topic_text(topic: &str) -> Option<&'static str> {
+    match topic {
+        "query" => Some(
+            "TOPIC: query (Structured CSV/TSV & JSONL Queries)\n\
+             \n\
+             Inspect schema in O(1) metadata-only mode:\n\
+               tfs schema data.csv.tfs\n\
+               tfs schema bundle.tfs:events/otel.jsonl --json\n\
+             \n\
+             Column/field-pruned queries:\n\
+               tfs query data.csv.tfs -s col1,col2 -w \"status == 500 and latency > 1500\" -f table\n\
+               tfs query data.csv.tfs -s 'city\\,state' -s zip_code --count\n\
+               tfs query otel.jsonl.tfs -s service,attrs.http.status -w \"attrs.http.status == 200\" -f jsonl\n\
+             \n\
+             --select rules:\n\
+               - Accepts comma-separated lists and/or repeatable `-s`/`--select`.\n\
+               - Escape literal commas in column names as `\\,` (e.g. `-s 'city\\,state,score'`).\n\
+             \n\
+             --where grammar:\n\
+               Operators: ==, !=, <, <=, >, >=, ~ (regex), contains, startswith, endswith, and, or, not, (...)\n\
+               Literals:  'str', \"str\", integers, floats, scientific notation (1e-3), true, false, null\n\
+               Fields:    bare identifiers, dotted nested JSONL paths (`attrs.http.status`), or backticks (`` `weird.col` ``).\n",
+        ),
+        "json" => Some(
+            "TOPIC: json (Machine-Readable JSON Output & Errors)\n\
+             \n\
+             Global `--json` emits a uniform top-level JSON object on stdout across all supported commands:\n\
+               codecs -> {\"codecs\": [...]}\n\
+               ls     -> {\"entries\": [...]}\n\
+               wc     -> {\"files\": [...], \"total\": {...}}\n\
+               head/tail/slice -> {\"lines\": [{\"line\": N, \"text\": \"...\"}, ...]}\n\
+               pack --per-file -> {\"archives\": [...]}\n\
+               verify (multi)  -> {\"ok\": bool, \"archives\": [...]}\n\
+               info (multi)    -> {\"archives\": [...]}\n\
+               query --count   -> {\"count\": N, \"stats\": {...}}\n\
+             \n\
+             Errors under `--json` are emitted on stderr as a single JSON object:\n\
+               {\"type\":\"error\",\"code\":\"E_...\",\"message\":\"...\",\"hint\":\"...\"}\n\
+             \n\
+             When `--max-bytes N` is smaller than the serialized JSON, stdout emits:\n\
+               {\"truncated\":true,\"full_bytes\":M}\n",
+        ),
+        "globs" => Some(
+            "TOPIC: globs (Archive Member Filtering)\n\
+             \n\
+             Use repeatable `-g, --glob <PATTERN>` on `ls`, `unpack`, `wc`, and `grep`:\n\
+               tfs ls -l bundle.tfs -g '*.csv' -g '*.jsonl'\n\
+               tfs grep -F ERROR bundle.tfs -g 'logs/**/*.log'\n\
+               tfs unpack bundle.tfs -g '**/run_1/*.csv' -o ./out\n\
+             \n\
+             Note: `-g/--glob` cannot be combined with explicit `archive.tfs:member` addressing.\n",
+        ),
+        "transforms" => Some(
+            "TOPIC: transforms (Format-Aware Reversible Transforms)\n\
+             \n\
+             Canonical names (identical in `--transform`, `tfs info`, and `tfs-py`):\n\
+               auto         Sniff content & pick best transform with >=2% adaptive raw fallback (default)\n\
+               raw          Bypass structural transforms; compress raw bytes directly\n\
+               tabular      RFC-4180 CSV/TSV columnar transform (enables column-pruned `tfs query`)\n\
+               jsonl        Schema-shape + per-key shredded JSONL transform (enables field-pruned `tfs query`)\n\
+               log_template CLP-style static template + variable columns (enables dict-pruned `tfs grep -F`)\n\
+               front_code   Prefix delta coding for sorted line lists\n",
+        ),
+        "exit-codes" => Some(
+            "TOPIC: exit-codes (Exit Status & Error Codes)\n\
+             \n\
+             Exit codes:\n\
+               0  Success (for `tfs grep`: at least one match found; also BrokenPipe on stdout)\n\
+               1  Runtime / verification / I/O error (for `tfs grep`: zero matches found)\n\
+               2  CLI argument parse error (for `tfs grep`: invalid regex or runtime error)\n\
+             \n\
+             Error codes (printed as `Error [E_...]` or JSON `\"code\"` on stderr):\n\
+               E_EXISTS, E_CORRUPT, E_NOT_FOUND, E_CODEC, E_FORMAT, E_QUERY, E_PERMISSION, E_IO, E_INVALID_ARGS\n",
+        ),
+        _ => None,
+    }
+}
+
+fn classify_error(err: &anyhow::Error) -> (&'static str, String, Option<&'static str>) {
+    for cause in err.chain() {
+        if let Some(te) = cause.downcast_ref::<TfsError>() {
+            return (te.code(), format!("{err:#}"), te.hint());
+        }
+        if let Some(ioe) = cause.downcast_ref::<io::Error>() {
+            let (code, hint) = match ioe.kind() {
+                io::ErrorKind::NotFound => (
+                    "E_NOT_FOUND",
+                    Some("check that the input file or archive path exists"),
+                ),
+                io::ErrorKind::PermissionDenied => (
+                    "E_PERMISSION",
+                    Some("check file and directory permissions"),
+                ),
+                io::ErrorKind::AlreadyExists => (
+                    "E_EXISTS",
+                    Some("pass --force (-f) to overwrite existing files"),
+                ),
+                _ => ("E_IO", None),
+            };
+            return (code, format!("{err:#}"), hint);
+        }
+    }
+    (
+        "E_INVALID_ARGS",
+        format!("{err:#}"),
+        Some("run 'tfs help --json' or 'tfs <command> --help' to inspect valid flags"),
+    )
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let json_mode = cli.json;
     let is_grep = matches!(cli.command, Commands::Grep { .. });
     match run(cli) {
         Ok(code) => code,
         Err(e) if is_broken_pipe(&e) => ExitCode::SUCCESS,
         Err(e) => {
-            let _ = writeln!(io::stderr(), "Error: {e:#}");
+            let (code, msg, hint) = classify_error(&e);
+            if json_mode {
+                let mut obj = serde_json::Map::new();
+                obj.insert("type".into(), serde_json::json!("error"));
+                obj.insert("code".into(), serde_json::json!(code));
+                obj.insert("message".into(), serde_json::json!(msg));
+                if let Some(h) = hint {
+                    obj.insert("hint".into(), serde_json::json!(h));
+                }
+                let _ = writeln!(io::stderr(), "{}", serde_json::Value::Object(obj));
+            } else {
+                let _ = writeln!(io::stderr(), "Error [{code}]: {msg}");
+                if let Some(h) = hint {
+                    let _ = writeln!(io::stderr(), "Hint: {h}");
+                }
+            }
             if is_grep {
                 // Q2 / U5: Standard grep/rg exit code 2 on error
                 ExitCode::from(2)
@@ -1074,27 +1343,46 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Verify { archives } => {
             if archives.len() == 1 {
                 let archive = &archives[0];
-                let res = Archive::open(archive, Arc::clone(&registry)).and_then(|a| a.verify());
-                match res {
-                    Ok(rep) => {
-                        if cli.json {
-                            let payload = serde_json::json!({
-                                "path": archive.display().to_string(),
-                                "ok": true,
-                                "entries_checked": rep.entries_checked,
-                                "blocks_checked": rep.blocks_checked,
-                                "dicts_checked": rep.dicts_checked,
-                            });
-                            write_json_bounded(&payload, cli.max_bytes)?;
+                match Archive::open(archive, Arc::clone(&registry)) {
+                    Ok(arc) => {
+                        let rep = arc.verify_detailed();
+                        if rep.ok {
+                            if cli.json {
+                                let payload = serde_json::json!({
+                                    "path": archive.display().to_string(),
+                                    "ok": true,
+                                    "entries_checked": rep.entries_checked,
+                                    "blocks_checked": rep.blocks_checked,
+                                    "dicts_checked": rep.dicts_checked,
+                                });
+                                write_json_bounded(&payload, cli.max_bytes)?;
+                            } else {
+                                let msg = format!(
+                                    "OK: verified {} entries, {} blocks, {} dicts in {}\n",
+                                    rep.entries_checked,
+                                    rep.blocks_checked,
+                                    rep.dicts_checked,
+                                    archive.display()
+                                );
+                                write_text_bounded(&msg, cli.max_bytes)?;
+                            }
                         } else {
-                            let msg = format!(
-                                "OK: verified {} entries, {} blocks, {} dicts in {}\n",
-                                rep.entries_checked,
-                                rep.blocks_checked,
-                                rep.dicts_checked,
-                                archive.display()
-                            );
-                            write_text_bounded(&msg, cli.max_bytes)?;
+                            let summary = format_verify_issues(&rep.issues);
+                            if cli.json {
+                                let payload = serde_json::json!({
+                                    "path": archive.display().to_string(),
+                                    "ok": false,
+                                    "code": "E_CORRUPT",
+                                    "entries_checked": rep.entries_checked,
+                                    "blocks_checked": rep.blocks_checked,
+                                    "dicts_checked": rep.dicts_checked,
+                                    "error": summary,
+                                    "issues": rep.issues,
+                                });
+                                write_json_bounded(&payload, cli.max_bytes)?;
+                                return Ok(ExitCode::FAILURE);
+                            }
+                            return Err(TfsError::Integrity(summary).into());
                         }
                     }
                     Err(e) => {
@@ -1102,6 +1390,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                             let payload = serde_json::json!({
                                 "path": archive.display().to_string(),
                                 "ok": false,
+                                "code": e.code(),
                                 "error": e.to_string(),
                             });
                             write_json_bounded(&payload, cli.max_bytes)?;
@@ -1115,26 +1404,49 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 let mut json_results = Vec::with_capacity(archives.len());
                 let mut out_buf = String::new();
                 for archive in &archives {
-                    let res = Archive::open(archive, Arc::clone(&registry)).and_then(|a| a.verify());
-                    match res {
-                        Ok(rep) => {
-                            if cli.json {
-                                json_results.push(serde_json::json!({
-                                    "path": archive.display().to_string(),
-                                    "ok": true,
-                                    "entries_checked": rep.entries_checked,
-                                    "blocks_checked": rep.blocks_checked,
-                                    "dicts_checked": rep.dicts_checked,
-                                }));
+                    match Archive::open(archive, Arc::clone(&registry)) {
+                        Ok(arc) => {
+                            let rep = arc.verify_detailed();
+                            if rep.ok {
+                                if cli.json {
+                                    json_results.push(serde_json::json!({
+                                        "path": archive.display().to_string(),
+                                        "ok": true,
+                                        "entries_checked": rep.entries_checked,
+                                        "blocks_checked": rep.blocks_checked,
+                                        "dicts_checked": rep.dicts_checked,
+                                    }));
+                                } else {
+                                    let _ = writeln!(
+                                        out_buf,
+                                        "OK: verified {} entries, {} blocks, {} dicts in {}",
+                                        rep.entries_checked,
+                                        rep.blocks_checked,
+                                        rep.dicts_checked,
+                                        archive.display()
+                                    );
+                                }
                             } else {
-                                let _ = writeln!(
-                                    out_buf,
-                                    "OK: verified {} entries, {} blocks, {} dicts in {}",
-                                    rep.entries_checked,
-                                    rep.blocks_checked,
-                                    rep.dicts_checked,
-                                    archive.display()
-                                );
+                                all_ok = false;
+                                let summary = format_verify_issues(&rep.issues);
+                                if cli.json {
+                                    json_results.push(serde_json::json!({
+                                        "path": archive.display().to_string(),
+                                        "ok": false,
+                                        "code": "E_CORRUPT",
+                                        "entries_checked": rep.entries_checked,
+                                        "blocks_checked": rep.blocks_checked,
+                                        "dicts_checked": rep.dicts_checked,
+                                        "error": summary,
+                                        "issues": rep.issues,
+                                    }));
+                                } else {
+                                    let _ = writeln!(
+                                        io::stderr(),
+                                        "FAIL [E_CORRUPT]: {}: {summary}",
+                                        archive.display()
+                                    );
+                                }
                             }
                         }
                         Err(e) => {
@@ -1143,10 +1455,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
                                 json_results.push(serde_json::json!({
                                     "path": archive.display().to_string(),
                                     "ok": false,
+                                    "code": e.code(),
                                     "error": e.to_string(),
                                 }));
                             } else {
-                                let _ = writeln!(io::stderr(), "FAIL: {}: {e}", archive.display());
+                                let _ = writeln!(
+                                    io::stderr(),
+                                    "FAIL [{}]: {}: {e}",
+                                    e.code(),
+                                    archive.display()
+                                );
                             }
                         }
                     }
@@ -1241,21 +1559,34 @@ fn run(cli: Cli) -> Result<ExitCode> {
             } else {
                 let mut stdout = io::stdout().lock();
                 let mut written = 0usize;
+                let mut truncated = false;
+                let total_entries = list.len();
+                let mut shown = 0usize;
                 for e in list {
                     let line = format!("{}\n", e.path);
                     if let Some(cap) = cli.max_bytes {
                         if written + line.len() > cap {
                             let rem = cap.saturating_sub(written);
                             if rem > 0 {
-                                stdout.write_all(truncate_utf8(&line, rem).as_bytes())?;
+                                let safe = truncate_utf8(&line, rem);
+                                stdout.write_all(safe.as_bytes())?;
+                                written += safe.len();
                             }
+                            truncated = true;
                             break;
                         }
                     }
                     stdout.write_all(line.as_bytes())?;
                     written += line.len();
+                    shown += 1;
                 }
                 stdout.flush()?;
+                if truncated {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "[tfs: stdout truncated at {written} bytes (--max-bytes) after {shown}/{total_entries} entries; filter with -g/--kind/--min-size]"
+                    );
+                }
             }
         }
 
@@ -1265,9 +1596,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
             let (arc_path, member) = parse_target(&target);
             let arc = Archive::open(&arc_path, registry)?;
-            let (idx, _) = arc.resolve_single_entry(member.as_deref())?;
+            let (idx, entry) = arc.resolve_single_entry(member.as_deref())?;
+            let raw_size = entry.raw_size;
             let stdout = io::stdout().lock();
-            cat_entry(&arc, idx, stdout, cli.max_bytes)?;
+            let written = cat_entry(&arc, idx, stdout, cli.max_bytes)?;
+            if cli.max_bytes.is_some() && written < raw_size {
+                let _ = writeln!(
+                    io::stderr(),
+                    "[tfs: stdout truncated at {written}/{raw_size} bytes (--max-bytes); page with `tfs slice -L START:END {target}`]"
+                );
+            }
         }
 
         Commands::Head {
@@ -1279,7 +1617,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let arc = Archive::open(&arc_path, registry)?;
             let (idx, _) = arc.resolve_single_entry(member.as_deref())?;
             let out = head_lines(&arc, idx, lines)?;
-            print_lines_bounded(&out, line_numbers, cli.json, cli.max_bytes)?;
+            print_lines_bounded(&out, line_numbers, cli.json, cli.max_bytes, &target)?;
         }
 
         Commands::Tail {
@@ -1291,7 +1629,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let arc = Archive::open(&arc_path, registry)?;
             let (idx, _) = arc.resolve_single_entry(member.as_deref())?;
             let out = tail_lines(&arc, idx, lines)?;
-            print_lines_bounded(&out, line_numbers, cli.json, cli.max_bytes)?;
+            print_lines_bounded(&out, line_numbers, cli.json, cli.max_bytes, &target)?;
         }
 
         Commands::Slice {
@@ -1304,7 +1642,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let arc = Archive::open(&arc_path, registry)?;
             let (idx, _) = arc.resolve_single_entry(member.as_deref())?;
             let out = slice_lines(&arc, idx, start, end)?;
-            print_lines_bounded(&out, line_numbers, cli.json, cli.max_bytes)?;
+            print_lines_bounded(&out, line_numbers, cli.json, cli.max_bytes, &target)?;
         }
 
         Commands::Wc {
@@ -1694,6 +2032,50 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 }
                 let text = String::from_utf8_lossy(&out_buf);
                 write_text_bounded(&text, cli.max_bytes)?;
+            }
+        }
+
+        Commands::Help { topic } => {
+            if cli.json {
+                let schema = cli_schema_json();
+                if let Some(ref t) = topic {
+                    if let Some(txt) = help_topic_text(t) {
+                        let payload = serde_json::json!({
+                            "topic": t,
+                            "content": txt,
+                        });
+                        write_json_bounded(&payload, cli.max_bytes)?;
+                    } else if let Some(cmd_obj) = schema["commands"].as_array().and_then(|arr| {
+                        arr.iter().find(|c| {
+                            c["name"].as_str() == Some(t.as_str())
+                                || c.get("aliases")
+                                    .and_then(|a| a.as_array())
+                                    .is_some_and(|al| al.iter().any(|x| x.as_str() == Some(t.as_str())))
+                        })
+                    }) {
+                        write_json_bounded(cmd_obj, cli.max_bytes)?;
+                    } else {
+                        bail!("unknown help topic or command '{t}' (valid topics: query, json, globs, transforms, exit-codes)");
+                    }
+                } else {
+                    write_json_bounded(&schema, cli.max_bytes)?;
+                }
+            } else if let Some(ref t) = topic {
+                if let Some(txt) = help_topic_text(t) {
+                    write_text_bounded(txt, cli.max_bytes)?;
+                } else {
+                    let mut root = Cli::command();
+                    if let Some(sc) = root.find_subcommand_mut(t) {
+                        let help_str = sc.render_long_help().to_string();
+                        write_text_bounded(&help_str, cli.max_bytes)?;
+                    } else {
+                        bail!("unknown help topic or command '{t}' (valid topics: query, json, globs, transforms, exit-codes)");
+                    }
+                }
+            } else {
+                let mut root = Cli::command();
+                let help_str = root.render_help().to_string();
+                write_text_bounded(&help_str, cli.max_bytes)?;
             }
         }
     }
