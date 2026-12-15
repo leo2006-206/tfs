@@ -1,70 +1,85 @@
-# Session Handoff — `tfs` (Text Files Saver)
+# Session Handoff — `tfs` Audit Remediation (Phase 2 Next)
 
-**Workspace:** `/home/leowong/Project/text-files-saver/gemini` (git-initialized; do not touch sibling `../claude/`).
-**Current State:** Milestones 1–5 are **complete, tested, and committed**. Milestone 6 (Tier B real-world evaluation + final polish/README) is next.
+**Workspace:** `/home/leowong/Project/text-files-saver/gemini` (git-initialized; do NOT touch sibling `../claude/`).
+**Current State:** Milestones 1–6 + **Audit Phase 1 (`C1–C9`, `H13–H14`)** are complete, tested, and committed (`13d3243`). All verifiable audit bugs (`C1–C9`, `H1–H14`, `M1–M15`) already have **automated Red-Green regression tests** in place.
+**Next Goal:** Execute **Phase 2** (High-severity fixes + Python bindings), verify every Phase 2 test flips `RED → GREEN`, update `docs/AUDIT_ISSUES.md`, commit, and **STOP for a user checkpoint** before Phase 3.
 
 ---
 
 ## 1. Quick Verification Commands (Run First in Next Session)
+
 ```bash
-# 1. Rust unit + integration tests (18 tests, runs offline in ~1.5s)
-cargo test --offline --manifest-path /home/leowong/Project/text-files-saver/gemini/Cargo.toml
+# 1. Run existing core tests (20/20 GREEN)
+cargo test --offline --manifest-path /home/leowong/Project/text-files-saver/gemini/Cargo.toml --lib --test container_ops --test query_ops --test transforms_roundtrip
 
-# 2. Build release CLI binary (`target/release/tfs`)
-cargo build --release --offline --manifest-path /home/leowong/Project/text-files-saver/gemini/Cargo.toml
+# 2. Run full Rust suite including audit regressions (Phase 1 = 16/16 GREEN; Phase 2/3 = 23 RED)
+cargo test --offline --no-fail-fast --manifest-path /home/leowong/Project/text-files-saver/gemini/Cargo.toml
 
-# 3. Rebuild/stage Python extension (`python/tfs.abi3.so`) & run Python tests (3 tests, ~0.1s)
+# 3. Rebuild/stage Python extension (`python/tfs.abi3.so`) & run Python tests
+#    (Currently: 3/3 test_tfs.py GREEN, 1/7 test_audit_regressions.py GREEN [C6], 6/7 RED [Phase 2/3])
 bash /home/leowong/Project/text-files-saver/gemini/python/build_ext.sh
 PYTHONPATH=/home/leowong/Project/text-files-saver/gemini/python python3 -m unittest discover -s /home/leowong/Project/text-files-saver/gemini/python/tests -v
 ```
-*(Note: Tier A datasets in `bench/datasets/` are gitignored; if missing, regenerate in ~2s via `python3 bench/collect_local.py && python3 bench/synthesize.py`.)*
 
 ---
 
-## 2. What Is Built & Verified
+## 2. Locked-In User Design Decisions (Q1–Q4)
 
-| Milestone | Scope | Key Files | Status |
-|---|---|---|---|
-| **M1** | Prior-art research, architecture spec, Rust workspace, pluggable `ByteCodec` (`store`/`zstd`/`lz4`/`xz`/custom), 61.1 MB Tier A benchmark suite + baselines | `docs/RESEARCH.md`, `docs/ARCHITECTURE.md`, `crates/tfs-core/src/codec/mod.rs`, `bench/{collect_local,synthesize,run_bench}.py` | Done |
-| **M2** | Unified `.tfs` v1 container (16B `TFS1` header, Dict section, CRC32 blocks, zstd-CBOR EOF catalog, 32B `1SFT` trailer, SHA-256 exact dedup, `(kind, ext)` small-file clustering + adaptive dict training, 4 MB line-aligned chunks) & shell ops (`pack`/`unpack`/`verify`/`info`/`ls`/`find`/`cat`/`head`/`tail`/`slice`/`wc`/`grep`/`codecs`) | `crates/tfs-core/src/container/`, `crates/tfs-core/src/sniff/mod.rs`, `crates/tfs-core/src/ops/mod.rs`, `crates/tfs-cli/src/main.rs` | Done |
-| **M3** | Format-aware reversible transforms (`Tabular`, `Jsonl`, `LogTemplate`, `FrontCode`) in strict byte-exact (SHA-256 verified) & opt-in `--semantic` modes + shared BtrBlocks-style column encoders (`Const`, `Rle`, `IntDelta`/`IntRaw`, `FixedDecDelta`, `Dict`, `FrontCode`, split `Raw`) + ≥2% adaptive raw-fallback guardrail | `crates/tfs-core/src/transform/`, `crates/tfs-core/tests/transforms_roundtrip.rs`, `bench/results/milestone3_tier_a.md` | Done |
-| **M4** | Structured Query Engine (`tfs schema` O(1) metadata-only, column/field-pruned `tfs query --select --where`, columnar `read_columns`), CLP-style row-level template pruning + prebuilt SIMD `memmem::Finder` + parallel chunk `grep`, clean `BrokenPipe` exit, `tfs cat` piping guidance | `crates/tfs-core/src/query/`, `crates/tfs-core/tests/query_ops.rs`, `bench/results/milestone4_tier_a.md` | Done |
-| **M5** | PyO3 (`abi3-py310`) Python bindings: `pack`, `unpack`, `verify`, `open` (`Archive` context manager), `list_codecs`, `register_codec` (custom Python compressors verified with `zlib`/`bz2`), GIL-releasing ops & columnar `read_columns` | `crates/tfs-py/`, `pyproject.toml`, `python/build_ext.sh`, `python/tests/test_tfs.py`, `python/examples/analytics_demo.py` | Done |
+- **Q1 (`H13` `tfs unpack` overwrite safety):** Refuse to overwrite existing files by default unless `--force` (`-f`) is passed. *(Done in Phase 1.)*
+- **Q2 (`U5` `tfs grep` exit codes):** Follow standard `grep`/`rg` exit codes (`0` = match found, `1` = no match, `2` = error). *(Queued for Phase 3; test `q2_u5_grep_exit_codes_match_standard_grep` already written.)*
+- **Q3 (`H4` CSV cell typing in `query` / Python `read_columns`):** Coerce numeric CSV cells cleanly to `int`/`float` while preserving leading-zero strings (e.g. `"02138"`) as strings. *(Queued for Phase 2; test `test_h4_readme_quickstart_snippets_and_q3_csv_numeric_coercion` already written.)*
+- **Q4 (Checkpointed execution):** **Stop and report after Phase 2** so the user can check session size and decide whether to continue Phase 3 here or hand off again.
 
 ---
 
-## 3. Key Architectural & Benchmark Takeaways
-- **Ratio & Speed (Tier A, `tfs strict` zstd-3 vs baselines):**
-  - `synth/nginx_access.log`: **14.64x** (70ms) vs `zstd-3` 8.07x / `zstd-19` 12.40x (5,196ms) / `xz-6` 12.40x (3,276ms).
-  - `synth/saas_analytics.csv`: **8.24x** (68ms) vs `zstd-3` 4.04x / `xz-6` 6.17x (3,574ms).
-  - `synth/agent_transcripts.jsonl`: **71.70x** (13ms) vs `zstd-3` 33.26x / `zstd-19` 49.99x.
-  - `real/logs/dpkg.log`: **15.53x** (`zstd-3`) / **21.29x** (`xz-6`) vs raw `zstd-3` 12.51x / `xz-6` 16.17x.
-  - `real/text/american_english_wordlist.txt`: **5.79x** (16ms) vs `xz-6` 4.80x (149ms).
-  - Adaptive guardrail confirmed: `prose_docs.txt` (4.30x) and `random_blob.bin` (1.00x `store`) have zero regression.
-- **Query Speed (Tier A):**
-  - `tfs schema`: **1.3–1.9 ms** (O(1) metadata-only).
-  - `tfs query` (column/field-pruned): **2.3×–2.8× faster** than `zstd -dc | awk` on CSVs, **9×–13× faster** than `zstd -dc | python` on JSONL (skipping `content`/`thinking` blocks).
-- **Grep vs `tfs cat | <tool>` Philosophy (Agreed with User):**
-  - Keep `tfs grep` lean for multi-file bundles, agent `--json` queries, and rare/absent literal searches.
-  - Recommend `tfs cat <target> | rg/awk/jq/...` (like `zstd -dc | ...`) for complex single-file Unix pipelines. `BrokenPipe` is handled cleanly (exit 0, silent stderr).
+## 3. Progress Tracker (`docs/AUDIT_ISSUES.md`)
+
+- **Full issue tracker (48 issues):** `docs/AUDIT_ISSUES.md` (11/48 checked off: all 9 Critical `C1–C9` + `H13–H14`).
+- **Reusable review prompt:** `docs/REVIEW_PROMPT.md`.
+- **Automated regression suites:**
+  - `crates/tfs-cli/tests/audit_cli.rs` (21 tests: 12 Phase 1 GREEN, 9 Phase 2/3 RED)
+  - `crates/tfs-core/tests/audit_regressions.rs` (18 tests: 4 Phase 1 GREEN, 14 Phase 2/3 RED)
+  - `python/tests/test_audit_regressions.py` (7 tests: 1 Phase 1 GREEN, 6 Phase 2/3 RED)
 
 ---
 
-## 4. Next Session: Milestone 6 Checklist
-1. **Tier B Real-World Benchmark (Read-Only! Do NOT modify any user files):**
-   - Requires `BypassSandbox: true` ONLY for the read-only benchmark script reading sampled slices from `~/SCC/Project/ThirdYearProject` and `~/Project/rsi`:
-     - Small-CSV swarm sample (e.g., 500–2,000 CSVs from `ThirdYearProject/sim/stat/` — test bundle mode with dedup + clustering + dictionary training vs `per-file zstd -3` and `tar | zstd -3`!).
-     - Large simulation CSV (`aco_none_1.csv` 1.17 GB or a 115 MB `*_none_1.csv` + `seq_a1.2.csv` 519 MB — measure ratio, pack/unpack throughput, and column-pruned `tfs query --select req_idx,latency_ms,site --where "site == 'om1'"` vs `zstd -dc | awk`!).
-     - Simulation site log (`*_site_om1.log` ~2.8 MB, 132k `frame N/M` lines — test `log_template` compression ratio!).
-     - Simulation events JSONL (`*.events.jsonl` ~4 MB) and real agent transcripts (`transcript_full.jsonl`, Claude UUID `.jsonl` from `Project/rsi/meter/ai-history/`).
-     - Coordinate `.txt` dump (`s14.txt` 64 MB / `s14x.txt` 91 MB — test `front_code`!).
-   - Write `bench/bench_tier_b.py` (never commit real user data; save aggregate metrics table to `bench/results/milestone6_tier_b.md`).
-2. **Tuning & Edge-Case Polish (Based on Tier B Findings):**
-   - Check if `--semantic` mode on fixed-decimal CSVs (`market_ohlcv.csv` / `saas_analytics.csv`) should preserve fixed scale (currently trimming `142.30` -> `142.3` breaks `FixedDecDelta`).
-   - Check dictionary training threshold & small-file clustering performance on 2,000+ homogeneous small CSVs (verify whether small CSVs in a bundle benefit from columnar transform OR clustered solid + zstd dict — measure both!).
-3. **Final `README.md` & Clean Roadmap TODOs:**
-   - Write user-facing `README.md` (install/build CLI & Python extension, CLI cookbook, piping with `tfs cat`, Python API & custom codec example, Tier A + Tier B benchmark summary).
-   - Document Post-v1 Roadmap TODOs cleanly (matching reserved CBOR catalog fields):
-     - **TODO 1:** Intra-chunk `seek_table` + column `zone_maps` (min/max predicate pushdown).
-     - **TODO 2:** Crash-safe **streaming append** via copy-on-write EOF catalog updates (`prev_footer_offset`).
-     - **TODO 3:** Zero-copy Arrow/DuckDB helpers in `tfs-py`.
+## 4. Next Session Scope: Phase 2 Checklist (Then STOP for Checkpoint)
+
+Implement the following fixes (and flip all corresponding tests from `RED → GREEN`):
+
+1. **`--where` UTF-8 Escape Panic (`H1`)** — `crates/tfs-core/src/query/expr.rs`
+   - Fix `\` escape scanning inside string literals to decode the next `char` (`s[i..].chars().next()`) and advance by `ch.len_utf8()`.
+   - *Flips green:* `audit_cli::h1_where_utf8_escape_does_not_panic`.
+2. **Query Engine & Schema Correctness (`H2`, `H3`, `H6`, `H9`, `H10`, `H12`)** — `crates/tfs-core/src/query/{engine,expr,schema}.rs`
+   - `H2`: Multi-chunk JSONL (`Jsonl`+`Jsonl` and `Jsonl`+`Raw`) — build unified column schema when `select` is empty and project every chunk into `out_cols` without overwriting `out_cols`.
+   - `H3`: Mixed `Tabular`+`Raw` CSV — populate `raw_header_cache` from `Tabular` chunks, use RFC-4180 parser on `Raw` fallback, and include `Raw` chunks in `inspect_schema` row count.
+   - `H6`: `read_columns` — deduplicate/preserve requested column order instead of pushing duplicate values into `BTreeMap` (return ordered `Vec<(String, Vec<Value>)>` or deduplicated map preserving order in `tfs-py`).
+   - `H9`: Top-level dotted JSONL keys (`http.status`, `service.name`) — check exact `key_map.get(full_name)` before dot-splitting; add `Tok::QuotedIdent` for backtick-quoted identifiers in `expr.rs` so `` `http.status` `` is never dot-split.
+   - `H10`: Duplicate CSV headers (`id,val,val`) — index columns directly `0..col_names.len()` when `select` is empty.
+   - `H12`: `query_entry` — dispatch on chunk `TransformKind::Tabular`/`Jsonl` before falling back to `entry.kind`.
+   - *Flips green:* `h2_*`, `h3_*`, `h6_*` (core + Python), `h9_*`, `h10_*`, `h12_*`.
+3. **Writer Safety & Wide Multi-Chunk CSV Header Propagation (`H8`, `H11`)** — `crates/tfs-core/src/container/writer.rs`
+   - `H8`: Canonicalize `output` path, reject `output == input`, exclude `output` from directory walks, and write via sibling tempfile + atomic rename (after `--verify` if enabled).
+   - `H11`: Replace the 64 KB `encode_tabular` probe in `writer.rs` with a lightweight header-row parser (preamble + first complete RFC-4180 row, no 64 KB cap / 4-row requirement) and run it whenever `Tabular` transform is active (including forced `--transform tabular`).
+   - *Flips green:* `audit_cli::h8_*`, `audit_regressions::h11_*`.
+4. **CLI `BrokenPipe` Safety (`H5`)** — `crates/tfs-cli/src/main.rs`
+   - Replace raw `println!` across all subcommands (`ls`, `find`, `wc`, `grep -l`, `--json`, etc.) with fallible `writeln!` on locked stdout and handle `ErrorKind::BrokenPipe` with clean exit 0.
+   - *Flips green:* `audit_cli::h5_broken_pipe_in_ls_exits_cleanly_without_panic`.
+5. **Python Bindings, CSV Numeric Coercion (Q3) & README Alignment (`H4`, `H7`, `M7`, `M14`)** — `crates/tfs-py/src/lib.rs`, `crates/tfs-core/src/query/{engine,expr}.rs`, `README.md`
+   - `H4` + Q3: Check `FieldVal::from_csv_cell` / `csv_cell_to_json` so numeric CSV cells coerce cleanly to `int`/`float` (not strings) while preserving leading-zero strings like `"02138"` as `str`. Align `tfs-py` signatures/aliases (`slice(start, end)` / `slice(member, start, end)`, `grep(..., fixed_string=...)` alias for `fixed_strings`, `register_codec(id, compress=..., decompress=...)` aliases for `compress_fn`/`decompress_fn`) and verify `README.md` snippets run cleanly.
+   - `H7`: Reject overwriting built-in codecs (`store`, `zstd`, `lz4`, `xz`) and validate `is_callable()` in `register_codec`.
+   - `M7`: Map `TfsError::Io` → `OSError`/`FileNotFoundError`, implement `Archive.close()` & real `__exit__` (raise `ValueError` after close), add `encoding`/`errors` to `read_text()`, reject empty `tfs.pack([], out)`.
+   - `M14`: Preserve `KeyboardInterrupt`/`SystemExit` raised inside Python custom codecs, enforce `bytes`/`bytearray` codec return type (not `list[int]`), accept general iterables/generators in `tfs.pack`, accept `list[str]` in `Archive.list`, distinguish `select=[]` from `select=None`, add `unregister_codec` & GIL-safe `Drop`.
+   - *Flips green:* `test_h4_*`, `test_h6_*`, `test_h7_*`, `test_m7_*`, `test_m14_*` (and rebuild `python/tfs.abi3.so` via `bash python/build_ext.sh`!).
+
+### Phase 2 Exit Criteria (Then STOP)
+- Rebuild release CLI (`cargo build --release --offline`) and Python extension (`bash python/build_ext.sh`).
+- Confirm all 23 pre-existing tests, all 17 Phase 1 tests, and all Phase 2 tests (`H1–H12`, `M7`, `M14`) are **GREEN** (with zero compiler warnings).
+- Check off completed issues in `docs/AUDIT_ISSUES.md`, commit Phase 2 cleanly, and **STOP for user checkpoint** before starting Phase 3.
+
+---
+
+## 5. Deferred to Phase 3 & 4 (After Phase 2 Checkpoint)
+
+- **Phase 3 (Medium Bugs & UX Polish):** `M1`–`M6`, `M8`–`M13`, `M15`, plus `U1`–`U10` (including Q2 standard `grep` exit codes `0`/`1`/`2`, `--max-bytes` UTF-8 & JSON handling, `parse_target` `.tfs:` fix, `--level -1`, `block_size_kib`/`chunk_size_kib` overflow/zero rejection, open-`File` handle for `Archive`, binary `wc`/`head`/`grep` consistency, `grep` `truncated: true` / `-C` dedup / Unicode `-i -F` / `-l -m`, `schema`/`query` `M15` edge cases, and `docs/ARCHITECTURE.md` spec sync).
+- **Phase 4 (Final Verification):** All 46 audit tests + 23 original tests 100% GREEN, Tier A benchmark re-verification (`bench/bench_m3.py`, `bench/bench_m4.py`) confirming zero ratio/latency regressions, final `docs/STATUS.md` update.
