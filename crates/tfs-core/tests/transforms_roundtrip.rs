@@ -324,6 +324,7 @@ fn tabular_header_separated_and_semantic_preserves_fixed_dec() {
                 max_matches: None,
                 globs: Vec::new(),
                 member: None,
+                ..Default::default()
             },
         )
         .unwrap();

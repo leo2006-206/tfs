@@ -222,6 +222,7 @@ fn multichunk_slice_head_tail_wc_and_grep() {
             max_matches: None,
             globs: vec![],
             member: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -243,6 +244,7 @@ fn multichunk_slice_head_tail_wc_and_grep() {
             max_matches: None,
             globs: vec![],
             member: None,
+            ..Default::default()
         },
     )
     .unwrap();

@@ -103,8 +103,8 @@ PYTHONPATH=python python3 python/examples/analytics_demo.py
 ### Pack, Unpack, Verify & Codecs
 
 ```bash
-# Pack a single file (strict byte-exact SHA-256 default, zstd level 3)
-tfs pack events.csv -o events.csv.tfs --verify
+# Pack a single file (strict byte-exact SHA-256 default; defaults to <input>.tfs)
+tfs pack events.csv --verify
 
 # Pack a directory tree into one unified bundle (dedup + solid clustering + dicts)
 tfs pack ./sim_outputs -o sim_outputs.tfs
@@ -112,16 +112,16 @@ tfs pack ./sim_outputs -o sim_outputs.tfs
 # Compress each file 1-to-1 into <file>.tfs
 tfs pack a.log b.csv --per-file --codec lz4
 
-# Maximum ratio archival with xz-6, or opt-in semantic normalization
-tfs pack access.log -o access.log.tfs --codec xz --level 6
+# Maximum ratio archival with xz-6, explicit transform, or opt-in semantic normalization
+tfs pack access.log -o access.log.tfs --codec xz --level 6 --transform log_template
 tfs pack metrics.csv -o metrics.sem.tfs --mode semantic
 
 # Verify block CRC32s and strict SHA-256 digests
 tfs verify sim_outputs.tfs
 
-# Unpack entire archive or only matching globs
+# Unpack entire archive or only matching globs (refuses to overwrite without --force)
 tfs unpack sim_outputs.tfs -o ./restored
-tfs unpack sim_outputs.tfs "**/run_1/*.csv" -o ./subset
+tfs unpack sim_outputs.tfs -g "**/run_1/*.csv" -o ./subset --force
 
 # List registered compression codecs
 tfs codecs
@@ -133,16 +133,17 @@ Target either a single-file archive (`file.tfs`) or a bundle member (`bundle.tfs
 
 ```bash
 tfs info sim_outputs.tfs --json
-tfs ls -l sim_outputs.tfs "*.csv"
-tfs find sim_outputs.tfs --kind tabular --min-size 65536
+tfs ls -l sim_outputs.tfs -g "*.csv"
+tfs ls -l sim_outputs.tfs --kind tabular --min-size 65536 --min-lines 100   # `tfs find` is an alias
 
 tfs head -n 25 -N access.log.tfs
 tfs tail -n 50 bundle.tfs:logs/worker.log
 tfs slice --lines 1000:1050 -N access.log.tfs
-tfs wc --fast sim_outputs.tfs           # O(1) metadata-only lines & bytes
+tfs wc --fast sim_outputs.tfs -g "*.csv" # O(1) metadata-only lines & bytes
 
-# Built-in grep (great for multi-file bundles, agent --json, and rare/absent literals)
-tfs grep -F "ConnectionResetError" logs_bundle.tfs --glob "*.log" -C 2 --max-matches 20
+# Built-in grep (standard grep exit codes 0/1/2, -A/-B/-C/-c/-v/-l, agent --json)
+tfs grep -F "ConnectionResetError" logs_bundle.tfs -g "*.log" -C 2 --max-matches 20
+tfs grep -c -v "INFO" app.log.tfs
 tfs grep "ERROR|FATAL" app.log.tfs --json --max-bytes 65536
 ```
 

@@ -255,6 +255,7 @@ fn dictionary_pruned_grep_matches_raw_exactly() {
             max_matches: None,
             globs: vec![],
             member: None,
+            ..Default::default()
         };
         let r1 = grep_archive(&arc_raw, &opts).unwrap();
         let r2 = grep_archive(&arc_tpl, &opts).unwrap();

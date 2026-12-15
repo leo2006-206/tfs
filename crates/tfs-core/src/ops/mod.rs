@@ -109,6 +109,8 @@ pub struct FindFilter {
     pub kind: Option<DetectedKind>,
     pub min_size: Option<u64>,
     pub max_size: Option<u64>,
+    pub min_lines: Option<u64>,
+    pub max_lines: Option<u64>,
 }
 
 fn build_globset(patterns: &[String]) -> Result<Option<GlobSet>> {
@@ -177,6 +179,18 @@ pub fn find_entries(arc: &Archive, filter: &FindFilter) -> Result<Vec<EntrySumma
         if let Some(max_sz) = filter.max_size {
             if e.raw_size > max_sz {
                 continue;
+            }
+        }
+        if let Some(min_l) = filter.min_lines {
+            match e.line_count {
+                Some(lc) if lc >= min_l => {}
+                _ => continue,
+            }
+        }
+        if let Some(max_l) = filter.max_lines {
+            match e.line_count {
+                Some(lc) if lc <= max_l => {}
+                _ => continue,
             }
         }
         out.push(EntrySummary::from_entry(idx, e));
@@ -285,7 +299,7 @@ fn open_unpack_target(target: &Path, force: bool) -> Result<File> {
                 )));
             }
             if !force {
-                return Err(TfsError::InvalidFormat(format!(
+                return Err(TfsError::AlreadyExists(format!(
                     "refusing to overwrite existing file '{}' (pass --force to overwrite)",
                     target.display()
                 )));
@@ -361,7 +375,7 @@ pub fn unpack_archive_with_options(
                 )));
             }
             Ok(_) if !force => {
-                return Err(TfsError::InvalidFormat(format!(
+                return Err(TfsError::AlreadyExists(format!(
                     "refusing to overwrite existing file '{}' (pass --force to overwrite)",
                     target.display()
                 )));
@@ -619,16 +633,29 @@ pub fn wc_entries(arc: &Archive, indices: &[usize], count_words: bool) -> Result
     stats.into_iter().collect()
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct GrepOptions {
     pub pattern: String,
     pub fixed_string: bool,
     pub ignore_case: bool,
     pub context: usize,
+    pub before_context: Option<usize>,
+    pub after_context: Option<usize>,
+    pub invert_match: bool,
     pub files_with_matches: bool,
     pub max_matches: Option<usize>,
     pub globs: Vec<String>,
     pub member: Option<String>,
+}
+
+impl GrepOptions {
+    pub fn effective_before_context(&self) -> usize {
+        self.before_context.unwrap_or(self.context)
+    }
+
+    pub fn effective_after_context(&self) -> usize {
+        self.after_context.unwrap_or(self.context)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1036,61 +1063,69 @@ fn grep_single_chunk(
     opts: &GrepOptions,
     cap: usize,
 ) -> Result<Vec<GrepMatch>> {
-    if let Matcher::FixedExact {
-        ref needle,
-        ref finder,
-    } = matcher
-    {
-        // Fast path 1: CLP-style row-level template pruning on LogTemplate chunks (when context == 0)
-        if opts.context == 0 {
-            if let Some(direct) = try_grep_log_template_direct(
-                arc,
-                chunk,
-                entry_path,
-                needle,
-                finder,
-                cap,
-                opts.files_with_matches,
-            )? {
-                return Ok(direct);
+    let before_ctx = opts.effective_before_context();
+    let after_ctx = opts.effective_after_context();
+    let has_context = before_ctx > 0 || after_ctx > 0;
+
+    if !opts.invert_match {
+        if let Matcher::FixedExact {
+            ref needle,
+            ref finder,
+        } = matcher
+        {
+            // Fast path 1: CLP-style row-level template pruning on LogTemplate chunks (when context == 0)
+            if !has_context {
+                if let Some(direct) = try_grep_log_template_direct(
+                    arc,
+                    chunk,
+                    entry_path,
+                    needle,
+                    finder,
+                    cap,
+                    opts.files_with_matches,
+                )? {
+                    return Ok(direct);
+                }
             }
-        }
-        // Fast path 2: Sound dictionary/type/alphabet chunk skip
-        if !chunk_may_contain_literal(arc, chunk, needle)? {
-            return Ok(Vec::new());
+            // Fast path 2: Sound dictionary/type/alphabet chunk skip
+            if !chunk_may_contain_literal(arc, chunk, needle)? {
+                return Ok(Vec::new());
+            }
         }
     }
 
     let bytes = arc.read_chunk_bytes(chunk)?;
     let mut chunk_matches = Vec::new();
 
-    // Fast path 3: Whole-buffer jump-to-hit SIMD scan for literal FixedExact (context == 0)
-    if let Matcher::FixedExact {
-        ref needle,
-        ref finder,
-    } = matcher
-    {
-        if opts.context == 0
-            && memchr::memchr(b'\n', needle).is_none()
-            && memchr::memchr(b'\r', needle).is_none()
+    // Fast path 3: Whole-buffer jump-to-hit SIMD scan for literal FixedExact (context == 0, non-inverted)
+    if !opts.invert_match {
+        if let Matcher::FixedExact {
+            ref needle,
+            ref finder,
+        } = matcher
         {
-            grep_bytes_fixed_fast(
-                &bytes,
-                finder,
-                chunk.line_start,
-                entry_path,
-                cap,
-                opts.files_with_matches,
-                &mut chunk_matches,
-            );
-            return Ok(chunk_matches);
-        }
-        if finder.find(&bytes).is_none() {
-            return Ok(chunk_matches);
+            if !has_context
+                && memchr::memchr(b'\n', needle).is_none()
+                && memchr::memchr(b'\r', needle).is_none()
+            {
+                grep_bytes_fixed_fast(
+                    &bytes,
+                    finder,
+                    chunk.line_start,
+                    entry_path,
+                    cap,
+                    opts.files_with_matches,
+                    &mut chunk_matches,
+                );
+                return Ok(chunk_matches);
+            }
+            if finder.find(&bytes).is_none() {
+                return Ok(chunk_matches);
+            }
         }
     }
 
-    if opts.context == 0 {
+    if !has_context {
         let mut line_no = chunk.line_start + 1;
         let mut pos = 0usize;
         while pos < bytes.len() && chunk_matches.len() < cap {
@@ -1102,7 +1137,7 @@ fn grep_single_chunk(
             if line.ends_with(b"\r") {
                 line = &line[..line.len() - 1];
             }
-            if matcher.is_match_bytes(line) {
+            if matcher.is_match_bytes(line) != opts.invert_match {
                 chunk_matches.push(GrepMatch {
                     path: entry_path.to_string(),
                     line_number: line_no,
@@ -1137,9 +1172,9 @@ fn grep_single_chunk(
             if chunk_matches.len() >= cap {
                 break;
             }
-            if matcher.is_match_bytes(line) {
-                let b_start = i.saturating_sub(opts.context);
-                let a_end = (i + 1 + opts.context).min(lines.len());
+            if matcher.is_match_bytes(line) != opts.invert_match {
+                let b_start = i.saturating_sub(before_ctx);
+                let a_end = (i + 1 + after_ctx).min(lines.len());
                 let before = (b_start..i)
                     .map(|j| {
                         (
@@ -1178,28 +1213,33 @@ fn fill_cross_chunk_context(
     arc: &Archive,
     entry_idx: usize,
     chunk: &ChunkDesc,
-    context: usize,
+    before_ctx: usize,
+    after_ctx: usize,
     total_lines: u64,
     matches: &mut [GrepMatch],
 ) -> Result<()> {
-    if context == 0 || matches.is_empty() {
+    if (before_ctx == 0 && after_ctx == 0) || matches.is_empty() {
         return Ok(());
     }
     let chunk_first_1 = chunk.line_start + 1;
     let chunk_last_1 = chunk.line_start + chunk.line_count;
-    let ctx = context as u64;
 
     for m in matches.iter_mut() {
-        let want_before_start = m.line_number.saturating_sub(ctx).max(1);
-        if want_before_start < chunk_first_1 && chunk.line_start > 0 {
-            let mut prefix = slice_lines(arc, entry_idx, want_before_start, Some(chunk.line_start))?;
-            prefix.extend(std::mem::take(&mut m.before));
-            m.before = prefix;
+        if before_ctx > 0 {
+            let want_before_start = m.line_number.saturating_sub(before_ctx as u64).max(1);
+            if want_before_start < chunk_first_1 && chunk.line_start > 0 {
+                let mut prefix =
+                    slice_lines(arc, entry_idx, want_before_start, Some(chunk.line_start))?;
+                prefix.extend(std::mem::take(&mut m.before));
+                m.before = prefix;
+            }
         }
-        let want_after_end = m.line_number.saturating_add(ctx).min(total_lines);
-        if want_after_end > chunk_last_1 {
-            let suffix = slice_lines(arc, entry_idx, chunk_last_1 + 1, Some(want_after_end))?;
-            m.after.extend(suffix);
+        if after_ctx > 0 {
+            let want_after_end = m.line_number.saturating_add(after_ctx as u64).min(total_lines);
+            if want_after_end > chunk_last_1 {
+                let suffix = slice_lines(arc, entry_idx, chunk_last_1 + 1, Some(want_after_end))?;
+                m.after.extend(suffix);
+            }
         }
     }
     Ok(())
@@ -1248,6 +1288,10 @@ pub fn grep_archive(arc: &Archive, opts: &GrepOptions) -> Result<GrepReport> {
         global_cap.saturating_add(1)
     };
 
+    let before_ctx = opts.effective_before_context();
+    let after_ctx = opts.effective_after_context();
+    let has_context = before_ctx > 0 || after_ctx > 0;
+
     let per_file: Vec<Result<(String, Vec<GrepMatch>)>> = if target_indices.len() == 1 {
         // Parallelize across chunks of a single large file!
         let idx = target_indices[0];
@@ -1263,8 +1307,16 @@ pub fn grep_archive(arc: &Archive, opts: &GrepOptions) -> Result<GrepReport> {
             .par_iter()
             .map(|chunk| {
                 let mut cm = grep_single_chunk(arc, chunk, &entry.path, &matcher, opts, probe_cap)?;
-                if opts.context > 0 && chunks.len() > 1 && !opts.files_with_matches {
-                    fill_cross_chunk_context(arc, idx, chunk, opts.context, total_lines, &mut cm)?;
+                if has_context && chunks.len() > 1 && !opts.files_with_matches {
+                    fill_cross_chunk_context(
+                        arc,
+                        idx,
+                        chunk,
+                        before_ctx,
+                        after_ctx,
+                        total_lines,
+                        &mut cm,
+                    )?;
                 }
                 Ok(cm)
             })
@@ -1301,8 +1353,16 @@ pub fn grep_archive(arc: &Archive, opts: &GrepOptions) -> Result<GrepReport> {
                     }
                     let rem = probe_cap.saturating_sub(file_matches.len());
                     let mut cm = grep_single_chunk(arc, chunk, &entry.path, &matcher, opts, rem)?;
-                    if opts.context > 0 && chunks.len() > 1 && !opts.files_with_matches {
-                        fill_cross_chunk_context(arc, idx, chunk, opts.context, total_lines, &mut cm)?;
+                    if has_context && chunks.len() > 1 && !opts.files_with_matches {
+                        fill_cross_chunk_context(
+                            arc,
+                            idx,
+                            chunk,
+                            before_ctx,
+                            after_ctx,
+                            total_lines,
+                            &mut cm,
+                        )?;
                     }
                     file_matches.extend(cm);
                     if opts.files_with_matches && !file_matches.is_empty() {

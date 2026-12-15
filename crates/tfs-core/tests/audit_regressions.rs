@@ -595,6 +595,7 @@ fn m2_grep_reports_truncated_true_when_max_matches_hit() {
             max_matches: Some(2),
             globs: vec![],
             member: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -656,6 +657,7 @@ fn m11_grep_fixed_ignore_case_handles_unicode() {
             max_matches: None,
             globs: vec![],
             member: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -687,6 +689,7 @@ fn m12_grep_files_with_matches_respects_max_matches_and_zero_cap() {
             max_matches: Some(2),
             globs: vec![],
             member: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -708,6 +711,7 @@ fn m12_grep_files_with_matches_respects_max_matches_and_zero_cap() {
             max_matches: Some(0),
             globs: vec![],
             member: None,
+            ..Default::default()
         },
     )
     .unwrap();

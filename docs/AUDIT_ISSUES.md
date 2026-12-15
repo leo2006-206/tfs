@@ -13,8 +13,8 @@
 | **Critical** | C1–C9 | 9 | 0 | 9 |
 | **High** | H1–H14 | 14 | 0 | 14 |
 | **Medium** | M1–M15 | 15 | 0 | 15 |
-| **Low / UX & Docs** | U1–U10 | 10 | 10 | 0 |
-| **Total** | | **48** | **10** | **38** |
+| **Low / UX & Docs** | U1–U10 | 10 | 4 | 6 |
+| **Total** | | **48** | **4** | **44** |
 
 ---
 
@@ -163,12 +163,12 @@
 
 ## Low / UX & Documentation (U1–U10)
 
-- [ ] **U1.** Single-file `tfs pack <file>` requires `-o` or `--per-file` instead of defaulting to `<file>.tfs`.
-- [ ] **U2.** Inconsistent glob flags across `unpack`, `ls`, `find`, `wc`, and `grep`.
-- [ ] **U3.** Silent flag conflicts / ignored flags (`pack --per-file -o`, `cat --json`, `:member --glob`, `slice 0:5` / `10:5`).
-- [ ] **U4.** Transform naming mismatch (`log_template` / `front_code` displayed in `info`/`README.md` vs `log` / `frontcode` in CLI `--transform`).
-- [ ] **U5.** `tfs grep` Unix convention gaps (exit `0` on no match instead of `1`, missing `-v`, `-c`, `-A`/`-B`, multi-archive `tfs grep pat *.tfs`).
-- [ ] **U6.** `tfs ls` vs `tfs find` redundancy and inconsistent flags (`-l`, filters, TSV output).
+- [x] **U1.** Single-file `tfs pack <file>` requires `-o` or `--per-file` instead of defaulting to `<file>.tfs`.
+- [x] **U2.** Inconsistent glob flags across `unpack`, `ls`, `find`, `wc`, and `grep`.
+- [x] **U3.** Silent flag conflicts / ignored flags (`pack --per-file -o`, `cat --json`, `:member --glob`, `slice 0:5` / `10:5`).
+- [x] **U4.** Transform naming mismatch (`log_template` / `front_code` displayed in `info`/`README.md` vs `log` / `frontcode` in CLI `--transform`).
+- [x] **U5.** `tfs grep` Unix convention gaps (exit `0` on no match instead of `1`, missing `-v`, `-c`, `-A`/`-B`, multi-archive `tfs grep pat *.tfs`). *(Exit codes `0`/`1`/`2` + `-v`/`-c`/`-A`/`-B` done; multi-archive deferred.)*
+- [x] **U6.** `tfs ls` vs `tfs find` redundancy and inconsistent flags (`-l`, filters, TSV output).
 - [ ] **U7.** `tfs query` formatting & selection gaps (`--select` comma delimiter prevents commas in column names, table byte-len UTF-8 misalignment & embedded newlines, missing `--count`/`--sort`).
 - [ ] **U8.** Missing high-value operations (stdin packing, single-member unpack to chosen path, multi-archive `verify`/`info`, `-L` short flag on `slice`, inconsistent JSON output shapes).
 - [ ] **U9.** Multi-directory basename collision (`d1/sub` + `d2/sub`) and `.` prefix drop in `tfs pack`.

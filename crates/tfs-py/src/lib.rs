@@ -2,7 +2,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use pyo3::exceptions::{
-    PyKeyError, PyKeyboardInterrupt, PyRuntimeError, PySystemExit, PyTypeError, PyValueError,
+    PyFileExistsError, PyKeyError, PyKeyboardInterrupt, PyRuntimeError, PySystemExit, PyTypeError,
+    PyValueError,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyList};
@@ -68,6 +69,7 @@ fn clear_codec_pyerr() {
 fn to_py_err(err: TfsError) -> PyErr {
     match err {
         TfsError::Io(io_err) => PyErr::from(io_err),
+        TfsError::AlreadyExists(m) => PyFileExistsError::new_err(m),
         TfsError::NotFound(m) => PyKeyError::new_err(m),
         TfsError::Query(m) | TfsError::UnknownCodec(m) | TfsError::InvalidFormat(m) => {
             PyValueError::new_err(m)
@@ -149,10 +151,10 @@ fn parse_transform(s: &str) -> PyResult<TransformPolicy> {
         "raw" => Ok(TransformPolicy::Raw),
         "tabular" => Ok(TransformPolicy::Tabular),
         "jsonl" => Ok(TransformPolicy::Jsonl),
-        "log" | "log_template" => Ok(TransformPolicy::LogTemplate),
-        "frontcode" | "front_code" => Ok(TransformPolicy::FrontCode),
+        "log_template" => Ok(TransformPolicy::LogTemplate),
+        "front_code" => Ok(TransformPolicy::FrontCode),
         other => Err(PyValueError::new_err(format!(
-            "invalid transform '{other}' (expected auto|raw|tabular|jsonl|log|frontcode)"
+            "invalid transform '{other}' (expected auto|raw|tabular|jsonl|log_template|front_code)"
         ))),
     }
 }
@@ -582,8 +584,17 @@ impl PyArchive {
         serialize_to_py(py, &rep)
     }
 
-    /// List entries (optionally filtered by glob str or list[str], kind, or uncompressed size).
-    #[pyo3(signature = (glob = None, *, kind = None, min_size = None, max_size = None))]
+    /// List entries (optionally filtered by glob str or list[str], kind, size, or line count).
+    #[pyo3(signature = (
+        glob = None,
+        *,
+        kind = None,
+        min_size = None,
+        max_size = None,
+        min_lines = None,
+        max_lines = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
     fn list(
         &self,
         py: Python<'_>,
@@ -591,6 +602,8 @@ impl PyArchive {
         kind: Option<&str>,
         min_size: Option<u64>,
         max_size: Option<u64>,
+        min_lines: Option<u64>,
+        max_lines: Option<u64>,
     ) -> PyResult<Py<PyAny>> {
         let inner = self.get_inner()?;
         let globs = extract_globs(glob)?;
@@ -603,6 +616,8 @@ impl PyArchive {
             kind: parsed_kind,
             min_size,
             max_size,
+            min_lines,
+            max_lines,
         };
         let entries = find_entries(&inner, &filter).map_err(to_py_err)?;
         serialize_to_py(py, &entries)
@@ -794,7 +809,10 @@ impl PyArchive {
         fixed_strings = None,
         fixed_string = None,
         ignore_case = false,
+        invert_match = false,
         context = 0,
+        before_context = None,
+        after_context = None,
         files_with_matches = false,
         max_matches = None,
     ))]
@@ -808,7 +826,10 @@ impl PyArchive {
         fixed_strings: Option<bool>,
         fixed_string: Option<bool>,
         ignore_case: bool,
+        invert_match: bool,
         context: usize,
+        before_context: Option<usize>,
+        after_context: Option<usize>,
         files_with_matches: bool,
         max_matches: Option<usize>,
     ) -> PyResult<Py<PyAny>> {
@@ -833,6 +854,9 @@ impl PyArchive {
             fixed_string: fixed,
             ignore_case,
             context,
+            before_context,
+            after_context,
+            invert_match,
             files_with_matches,
             max_matches,
             globs: globs.unwrap_or_default(),

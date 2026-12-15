@@ -22,6 +22,9 @@ pub enum TfsError {
     #[error("entry not found: {0}")]
     NotFound(String),
 
+    #[error("{0}")]
+    AlreadyExists(String),
+
     #[error("query error: {0}")]
     Query(String),
 }

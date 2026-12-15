@@ -2,10 +2,11 @@ use std::collections::BTreeMap;
 use std::fmt::Write as FmtWrite;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use tfs_core::container::pack_paths;
 use tfs_core::ops::{
     archive_info, cat_entry, find_entries, grep_archive, head_lines, slice_lines, tail_lines,
@@ -36,6 +37,13 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(Args, Debug, Clone, Default)]
+struct GlobArgs {
+    /// Restrict to archive entries matching glob pattern(s) (repeatable)
+    #[arg(short = 'g', long = "glob", value_name = "PATTERN")]
+    globs: Vec<String>,
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum CliMode {
     Strict,
@@ -48,8 +56,10 @@ enum CliTransform {
     Raw,
     Tabular,
     Jsonl,
-    Log,
-    Frontcode,
+    #[value(name = "log_template")]
+    LogTemplate,
+    #[value(name = "front_code")]
+    FrontCode,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -66,8 +76,8 @@ impl From<CliTransform> for TransformPolicy {
             CliTransform::Raw => TransformPolicy::Raw,
             CliTransform::Tabular => TransformPolicy::Tabular,
             CliTransform::Jsonl => TransformPolicy::Jsonl,
-            CliTransform::Log => TransformPolicy::LogTemplate,
-            CliTransform::Frontcode => TransformPolicy::FrontCode,
+            CliTransform::LogTemplate => TransformPolicy::LogTemplate,
+            CliTransform::FrontCode => TransformPolicy::FrontCode,
         }
     }
 }
@@ -112,7 +122,7 @@ enum Commands {
         #[arg(required = true)]
         inputs: Vec<PathBuf>,
 
-        /// Output .tfs archive path (required unless --per-file is set)
+        /// Output .tfs archive path (defaults to <input>.tfs for a single input)
         #[arg(short, long)]
         output: Option<PathBuf>,
 
@@ -162,8 +172,8 @@ enum Commands {
         /// Archive path (.tfs)
         archive: PathBuf,
 
-        /// Optional glob pattern(s) restricting which entries to extract
-        globs: Vec<String>,
+        #[command(flatten)]
+        glob_args: GlobArgs,
 
         /// Destination directory
         #[arg(short, long, default_value = ".")]
@@ -190,27 +200,18 @@ enum Commands {
         archive: PathBuf,
     },
 
-    /// List entries inside a .tfs archive
+    /// List and filter entries inside a .tfs archive (alias: find)
+    #[command(visible_alias = "find")]
     Ls {
         /// Archive path (.tfs)
         archive: PathBuf,
 
-        /// Optional glob pattern
-        glob: Option<String>,
-
-        /// Long listing format (size, lines, kind, dedup, path)
+        /// Long listing format (size, lines, kind, path, dedup)
         #[arg(short = 'l', long)]
         long: bool,
-    },
 
-    /// Search archive metadata by glob, content kind, or size
-    Find {
-        /// Archive path (.tfs)
-        archive: PathBuf,
-
-        /// Glob pattern(s) matching entry path or filename
-        #[arg(long = "name")]
-        names: Vec<String>,
+        #[command(flatten)]
+        glob_args: GlobArgs,
 
         /// Filter by content-sniffed kind
         #[arg(long, value_enum)]
@@ -223,6 +224,14 @@ enum Commands {
         /// Maximum uncompressed size in bytes
         #[arg(long)]
         max_size: Option<u64>,
+
+        /// Minimum logical line count (O(1) catalog metadata)
+        #[arg(long)]
+        min_lines: Option<u64>,
+
+        /// Maximum logical line count (O(1) catalog metadata)
+        #[arg(long)]
+        max_lines: Option<u64>,
     },
 
     /// Stream an archive entry to stdout (`file.tfs` or `bundle.tfs:member`), e.g. `tfs cat a.tfs | rg foo`
@@ -278,9 +287,8 @@ enum Commands {
         /// Target archive or `archive.tfs:member`
         target: String,
 
-        /// Optional glob filter when targeting a multi-file bundle
-        #[arg(long)]
-        glob: Vec<String>,
+        #[command(flatten)]
+        glob_args: GlobArgs,
 
         /// Skip word count to read lines & bytes in O(1) from catalog metadata
         #[arg(long)]
@@ -303,17 +311,32 @@ enum Commands {
         #[arg(short = 'i', long)]
         ignore_case: bool,
 
-        /// Lines of before/after context
+        /// Select non-matching lines
+        #[arg(short = 'v', long)]
+        invert_match: bool,
+
+        /// Only print a count of matching lines per file
+        #[arg(short = 'c', long)]
+        count: bool,
+
+        /// Lines of before and after context
         #[arg(short = 'C', long, default_value_t = 0)]
         context: usize,
+
+        /// Lines of leading context before each match
+        #[arg(short = 'B', long)]
+        before_context: Option<usize>,
+
+        /// Lines of trailing context after each match
+        #[arg(short = 'A', long)]
+        after_context: Option<usize>,
 
         /// Only print names of files with matches
         #[arg(short = 'l', long)]
         files_with_matches: bool,
 
-        /// Restrict search to members matching glob(s)
-        #[arg(long)]
-        glob: Vec<String>,
+        #[command(flatten)]
+        glob_args: GlobArgs,
 
         /// Stop after at most N matches
         #[arg(short = 'm', long)]
@@ -376,6 +399,18 @@ fn parse_target(raw: &str) -> (PathBuf, Option<String>) {
     (PathBuf::from(raw), None)
 }
 
+fn default_pack_output(input: &Path) -> Result<PathBuf> {
+    let raw = input.to_string_lossy();
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        bail!(
+            "cannot infer default output filename for '{}'; pass --output <file.tfs>",
+            input.display()
+        );
+    }
+    Ok(PathBuf::from(format!("{trimmed}.tfs")))
+}
+
 fn parse_line_range(spec: &str) -> Result<(u64, Option<u64>)> {
     let (a, b) = spec
         .split_once(':')
@@ -383,17 +418,29 @@ fn parse_line_range(spec: &str) -> Result<(u64, Option<u64>)> {
     let start = if a.is_empty() {
         1
     } else {
-        a.parse::<u64>()
-            .with_context(|| format!("invalid start line '{a}'"))?
-            .max(1)
+        let v = a
+            .parse::<u64>()
+            .with_context(|| format!("invalid start line '{a}'"))?;
+        if v == 0 {
+            bail!("invalid --lines range '{spec}': start line must be >= 1 (1-based)");
+        }
+        v
     };
     let end = if b.is_empty() {
         None
     } else {
-        Some(
-            b.parse::<u64>()
-                .with_context(|| format!("invalid end line '{b}'"))?,
-        )
+        let v = b
+            .parse::<u64>()
+            .with_context(|| format!("invalid end line '{b}'"))?;
+        if v == 0 {
+            bail!("invalid --lines range '{spec}': end line must be >= 1 (1-based)");
+        }
+        if v < start {
+            bail!(
+                "invalid --lines range '{spec}': end line ({v}) cannot be less than start line ({start})"
+            );
+        }
+        Some(v)
     };
     Ok((start, end))
 }
@@ -411,6 +458,49 @@ fn fmt_bytes(n: u64) -> String {
         v /= 1024.0;
     }
     format!("{n} B")
+}
+
+/// Format tabular rows with dynamic column widths, 2-space column gaps, and no trailing spaces.
+fn format_aligned_rows(rows: &[Vec<String>], right_align: &[bool], indent: &str) -> String {
+    if rows.is_empty() {
+        return String::new();
+    }
+    let ncols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let mut widths = vec![0usize; ncols];
+    for row in rows {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(cell.chars().count());
+        }
+    }
+    let mut out = String::new();
+    for row in rows {
+        out.push_str(indent);
+        let last = row.len().saturating_sub(1);
+        for (i, cell) in row.iter().enumerate() {
+            if i > 0 {
+                out.push_str("  ");
+            }
+            let w = widths[i];
+            let len = cell.chars().count();
+            let pad = w.saturating_sub(len);
+            let is_right = right_align.get(i).copied().unwrap_or(false);
+            if i == last && !is_right {
+                out.push_str(cell);
+            } else if is_right {
+                for _ in 0..pad {
+                    out.push(' ');
+                }
+                out.push_str(cell);
+            } else {
+                out.push_str(cell);
+                for _ in 0..pad {
+                    out.push(' ');
+                }
+            }
+        }
+        out.push('\n');
+    }
+    out
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
@@ -498,7 +588,7 @@ fn print_lines_bounded(
     Ok(())
 }
 
-/// Render `grep` matches with deduplicated overlapping `-C` context lines and `--` group separators (`M3`).
+/// Render `grep` matches with deduplicated overlapping context lines and `--` group separators (`M3`).
 fn render_grep_matches(matches: &[GrepMatch], multi: bool, has_context: bool) -> String {
     let mut out = String::new();
     let mut emitted_group = false;
@@ -512,7 +602,6 @@ fn render_grep_matches(matches: &[GrepMatch], multi: bool, has_context: bool) ->
         }
 
         if has_context {
-            // Merge overlapping before/match/after lines in line-number order; match wins over context.
             let mut lines: BTreeMap<u64, (bool, &str)> = BTreeMap::new();
             for m in &matches[idx..group_end] {
                 for (ln, txt) in &m.before {
@@ -574,16 +663,25 @@ fn is_broken_pipe(err: &anyhow::Error) -> bool {
     false
 }
 
-fn main() -> Result<()> {
-    match run() {
-        Ok(()) => Ok(()),
-        Err(e) if is_broken_pipe(&e) => Ok(()),
-        Err(e) => Err(e),
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let is_grep = matches!(cli.command, Commands::Grep { .. });
+    match run(cli) {
+        Ok(code) => code,
+        Err(e) if is_broken_pipe(&e) => ExitCode::SUCCESS,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "Error: {e:#}");
+            if is_grep {
+                // Q2 / U5: Standard grep/rg exit code 2 on error
+                ExitCode::from(2)
+            } else {
+                ExitCode::FAILURE
+            }
+        }
     }
 }
 
-fn run() -> Result<()> {
-    let cli = Cli::parse();
+fn run(cli: Cli) -> Result<ExitCode> {
     let registry = Arc::new(CodecRegistry::with_builtins());
 
     match cli.command {
@@ -599,16 +697,17 @@ fn run() -> Result<()> {
             if cli.json {
                 write_json_bounded(&serde_json::to_value(&list)?, cli.max_bytes)?;
             } else {
-                let mut buf = String::new();
-                for item in list {
-                    let _ = writeln!(
-                        buf,
-                        "{}\tdict={}",
-                        item["id"].as_str().unwrap_or(""),
-                        item["supports_dict"]
-                    );
-                }
-                write_text_bounded(&buf, cli.max_bytes)?;
+                let rows: Vec<Vec<String>> = list
+                    .iter()
+                    .map(|item| {
+                        vec![
+                            item["id"].as_str().unwrap_or("").to_string(),
+                            format!("dict={}", item["supports_dict"]),
+                        ]
+                    })
+                    .collect();
+                let formatted = format_aligned_rows(&rows, &[false, false], "");
+                write_text_bounded(&formatted, cli.max_bytes)?;
             }
         }
 
@@ -626,6 +725,9 @@ fn run() -> Result<()> {
             no_dict,
             verify,
         } => {
+            if per_file && output.is_some() {
+                bail!("cannot combine --per-file with --output (-o)");
+            }
             if block_size_kib == 0 {
                 bail!("--block-size-kib must be >= 1");
             }
@@ -687,7 +789,14 @@ fn run() -> Result<()> {
                     write_text_bounded(&buf, cli.max_bytes)?;
                 }
             } else {
-                let out_path = output.context("--output <file.tfs> is required unless --per-file is set")?;
+                // U1: Default single-input `tfs pack <input>` to `<input>.tfs`
+                let out_path = match output {
+                    Some(p) => p,
+                    None if inputs.len() == 1 => default_pack_output(&inputs[0])?,
+                    None => bail!(
+                        "--output <file.tfs> is required when packing multiple inputs (or pass --per-file)"
+                    ),
+                };
                 let sum = pack_paths(&inputs, &out_path, registry, &opts)?;
                 if cli.json {
                     write_json_bounded(&serde_json::to_value(&sum)?, cli.max_bytes)?;
@@ -710,13 +819,13 @@ fn run() -> Result<()> {
 
         Commands::Unpack {
             archive,
-            globs,
+            glob_args,
             output,
             no_verify,
             force,
         } => {
             let arc = Archive::open(&archive, registry)?;
-            let sum = unpack_archive_with_options(&arc, &output, &globs, !no_verify, force)?;
+            let sum = unpack_archive_with_options(&arc, &output, &glob_args.globs, !no_verify, force)?;
             if cli.json {
                 write_json_bounded(&serde_json::to_value(&sum)?, cli.max_bytes)?;
             } else {
@@ -774,33 +883,48 @@ fn run() -> Result<()> {
                 );
                 if !info.by_kind.is_empty() {
                     let _ = writeln!(buf, "Kinds:");
-                    for (k, ks) in &info.by_kind {
-                        let _ = writeln!(buf, "  {k:10} {:6} files  {}", ks.files, fmt_bytes(ks.raw_bytes));
-                    }
+                    let rows: Vec<Vec<String>> = info
+                        .by_kind
+                        .iter()
+                        .map(|(k, ks)| {
+                            vec![
+                                k.clone(),
+                                format!("{} files", ks.files),
+                                fmt_bytes(ks.raw_bytes),
+                            ]
+                        })
+                        .collect();
+                    buf.push_str(&format_aligned_rows(&rows, &[false, true, true], "  "));
                 }
                 if !info.by_transform.is_empty() {
                     let _ = writeln!(buf, "Transforms:");
-                    for (t, cnt) in &info.by_transform {
-                        let _ = writeln!(buf, "  {t:12} {:6} chunks", cnt);
-                    }
+                    let rows: Vec<Vec<String>> = info
+                        .by_transform
+                        .iter()
+                        .map(|(t, cnt)| vec![t.clone(), format!("{cnt} chunks")])
+                        .collect();
+                    buf.push_str(&format_aligned_rows(&rows, &[false, true], "  "));
                 }
                 if !info.by_codec.is_empty() {
                     let _ = writeln!(buf, "Codecs:");
-                    for (c, cs) in &info.by_codec {
-                        let r = if cs.comp_bytes > 0 {
-                            cs.raw_bytes as f64 / cs.comp_bytes as f64
-                        } else {
-                            0.0
-                        };
-                        let _ = writeln!(
-                            buf,
-                            "  {c:10} {:6} blocks  {} -> {} ({:.2}x)",
-                            cs.blocks,
-                            fmt_bytes(cs.raw_bytes),
-                            fmt_bytes(cs.comp_bytes),
-                            r
-                        );
-                    }
+                    let rows: Vec<Vec<String>> = info
+                        .by_codec
+                        .iter()
+                        .map(|(c, cs)| {
+                            let r = if cs.comp_bytes > 0 {
+                                cs.raw_bytes as f64 / cs.comp_bytes as f64
+                            } else {
+                                0.0
+                            };
+                            vec![
+                                c.clone(),
+                                format!("{} blocks", cs.blocks),
+                                format!("{} -> {}", fmt_bytes(cs.raw_bytes), fmt_bytes(cs.comp_bytes)),
+                                format!("({r:.2}x)"),
+                            ]
+                        })
+                        .collect();
+                    buf.push_str(&format_aligned_rows(&rows, &[false, true, true, true], "  "));
                 }
                 write_text_bounded(&buf, cli.max_bytes)?;
             }
@@ -808,50 +932,46 @@ fn run() -> Result<()> {
 
         Commands::Ls {
             archive,
-            glob,
             long,
+            glob_args,
+            kind,
+            min_size,
+            max_size,
+            min_lines,
+            max_lines,
         } => {
             let arc = Archive::open(&archive, registry)?;
-            let globs = glob.into_iter().collect();
             let list = find_entries(
                 &arc,
                 &FindFilter {
-                    globs,
-                    ..Default::default()
+                    globs: glob_args.globs,
+                    kind: kind.map(Into::into),
+                    min_size,
+                    max_size,
+                    min_lines,
+                    max_lines,
                 },
             )?;
             if cli.json {
                 write_json_bounded(&serde_json::to_value(&list)?, cli.max_bytes)?;
             } else if long {
-                let mut stdout = io::stdout().lock();
-                let mut written = 0usize;
-                for e in list {
-                    let lc = e
-                        .line_count
-                        .map(|n| format!("{n:>8}L"))
-                        .unwrap_or_else(|| "       - ".to_string());
-                    let dup = if e.dedup { " [dedup]" } else { "" };
-                    let line = format!(
-                        "{:>10}  {}  {:8}  {}{}\n",
-                        fmt_bytes(e.raw_size),
-                        lc,
-                        e.kind.as_str(),
-                        e.path,
-                        dup
-                    );
-                    if let Some(cap) = cli.max_bytes {
-                        if written + line.len() > cap {
-                            let rem = cap.saturating_sub(written);
-                            if rem > 0 {
-                                stdout.write_all(truncate_utf8(&line, rem).as_bytes())?;
-                            }
-                            break;
-                        }
-                    }
-                    stdout.write_all(line.as_bytes())?;
-                    written += line.len();
-                }
-                stdout.flush()?;
+                let rows: Vec<Vec<String>> = list
+                    .iter()
+                    .map(|e| {
+                        let lc = e
+                            .line_count
+                            .map(|n| format!("{n}L"))
+                            .unwrap_or_else(|| "-".to_string());
+                        let path = if e.dedup {
+                            format!("{} [dedup]", e.path)
+                        } else {
+                            e.path.clone()
+                        };
+                        vec![fmt_bytes(e.raw_size), lc, e.kind.as_str().to_string(), path]
+                    })
+                    .collect();
+                let formatted = format_aligned_rows(&rows, &[true, true, false, false], "");
+                write_text_bounded(&formatted, cli.max_bytes)?;
             } else {
                 let mut stdout = io::stdout().lock();
                 let mut written = 0usize;
@@ -873,47 +993,10 @@ fn run() -> Result<()> {
             }
         }
 
-        Commands::Find {
-            archive,
-            names,
-            kind,
-            min_size,
-            max_size,
-        } => {
-            let arc = Archive::open(&archive, registry)?;
-            let list = find_entries(
-                &arc,
-                &FindFilter {
-                    globs: names,
-                    kind: kind.map(Into::into),
-                    min_size,
-                    max_size,
-                },
-            )?;
-            if cli.json {
-                write_json_bounded(&serde_json::to_value(&list)?, cli.max_bytes)?;
-            } else {
-                let mut stdout = io::stdout().lock();
-                let mut written = 0usize;
-                for e in list {
-                    let line = format!("{}\t{}\t{}\n", e.path, e.raw_size, e.kind.as_str());
-                    if let Some(cap) = cli.max_bytes {
-                        if written + line.len() > cap {
-                            let rem = cap.saturating_sub(written);
-                            if rem > 0 {
-                                stdout.write_all(truncate_utf8(&line, rem).as_bytes())?;
-                            }
-                            break;
-                        }
-                    }
-                    stdout.write_all(line.as_bytes())?;
-                    written += line.len();
-                }
-                stdout.flush()?;
-            }
-        }
-
         Commands::Cat { target } => {
+            if cli.json {
+                bail!("--json is not supported with `tfs cat` (use `head`/`tail`/`slice` for structured line output)");
+            }
             let (arc_path, member) = parse_target(&target);
             let arc = Archive::open(&arc_path, registry)?;
             let (idx, _) = arc.resolve_single_entry(member.as_deref())?;
@@ -958,16 +1041,23 @@ fn run() -> Result<()> {
             print_lines_bounded(&out, line_numbers, cli.json, cli.max_bytes)?;
         }
 
-        Commands::Wc { target, glob, fast } => {
+        Commands::Wc {
+            target,
+            glob_args,
+            fast,
+        } => {
             let (arc_path, member) = parse_target(&target);
+            if member.is_some() && !glob_args.globs.is_empty() {
+                bail!("cannot specify both an explicit archive member and --glob (-g)");
+            }
             let arc = Archive::open(&arc_path, registry)?;
             let indices: Vec<usize> = if let Some(ref m) = member {
                 vec![arc.resolve_single_entry(Some(m))?.0]
-            } else if !glob.is_empty() {
+            } else if !glob_args.globs.is_empty() {
                 find_entries(
                     &arc,
                     &FindFilter {
-                        globs: glob,
+                        globs: glob_args.globs,
                         ..Default::default()
                     },
                 )?
@@ -981,7 +1071,7 @@ fn run() -> Result<()> {
             if cli.json {
                 write_json_bounded(&serde_json::to_value(&stats)?, cli.max_bytes)?;
             } else {
-                let mut buf = String::new();
+                let mut rows: Vec<Vec<String>> = Vec::with_capacity(stats.len() + 1);
                 let mut tot_l = 0u64;
                 let mut tot_w = 0u64;
                 let mut tot_b = 0u64;
@@ -990,19 +1080,43 @@ fn run() -> Result<()> {
                     tot_b += s.bytes;
                     if let Some(w) = s.words {
                         tot_w += w;
-                        let _ = writeln!(buf, "{:>8} {:>10} {:>10} {}", s.lines, w, s.bytes, s.path);
+                        rows.push(vec![
+                            s.lines.to_string(),
+                            w.to_string(),
+                            s.bytes.to_string(),
+                            s.path.clone(),
+                        ]);
                     } else {
-                        let _ = writeln!(buf, "{:>8} {:>10} {}", s.lines, s.bytes, s.path);
+                        rows.push(vec![
+                            s.lines.to_string(),
+                            s.bytes.to_string(),
+                            s.path.clone(),
+                        ]);
                     }
                 }
                 if stats.len() > 1 {
                     if !fast {
-                        let _ = writeln!(buf, "{:>8} {:>10} {:>10} total", tot_l, tot_w, tot_b);
+                        rows.push(vec![
+                            tot_l.to_string(),
+                            tot_w.to_string(),
+                            tot_b.to_string(),
+                            "total".to_string(),
+                        ]);
                     } else {
-                        let _ = writeln!(buf, "{:>8} {:>10} total", tot_l, tot_b);
+                        rows.push(vec![
+                            tot_l.to_string(),
+                            tot_b.to_string(),
+                            "total".to_string(),
+                        ]);
                     }
                 }
-                write_text_bounded(&buf, cli.max_bytes)?;
+                let align: &[bool] = if !fast {
+                    &[true, true, true, false]
+                } else {
+                    &[true, true, false]
+                };
+                let formatted = format_aligned_rows(&rows, align, "");
+                write_text_bounded(&formatted, cli.max_bytes)?;
             }
         }
 
@@ -1011,27 +1125,69 @@ fn run() -> Result<()> {
             target,
             fixed_strings,
             ignore_case,
+            invert_match,
+            count,
             context,
+            before_context,
+            after_context,
             files_with_matches,
-            glob,
+            glob_args,
             max_matches,
         } => {
+            if count && files_with_matches {
+                bail!("cannot combine --count (-c) with --files-with-matches (-l)");
+            }
             let (arc_path, member) = parse_target(&target);
+            if member.is_some() && !glob_args.globs.is_empty() {
+                bail!("cannot specify both an explicit archive member and --glob (-g)");
+            }
             let arc = Archive::open(&arc_path, registry)?;
+            let eff_before = if count { 0 } else { before_context.unwrap_or(context) };
+            let eff_after = if count { 0 } else { after_context.unwrap_or(context) };
+            let has_context = eff_before > 0 || eff_after > 0;
+            let single_target = member.is_some() || arc.entries().len() == 1;
+
             let report = grep_archive(
                 &arc,
                 &GrepOptions {
                     pattern,
                     fixed_string: fixed_strings,
                     ignore_case,
-                    context,
+                    context: if count { 0 } else { context },
+                    before_context: if count { Some(0) } else { before_context },
+                    after_context: if count { Some(0) } else { after_context },
+                    invert_match,
                     files_with_matches,
                     max_matches,
-                    globs: glob,
+                    globs: glob_args.globs,
                     member,
                 },
             )?;
-            if cli.json {
+
+            let any_match = !report.matched_files.is_empty();
+
+            if count {
+                let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+                for m in &report.matches {
+                    *counts.entry(m.path.as_str()).or_insert(0) += 1;
+                }
+                if cli.json {
+                    let payload = serde_json::json!({
+                        "counts": counts,
+                        "total_matches": report.matches.len(),
+                        "truncated": report.truncated,
+                    });
+                    write_json_bounded(&payload, cli.max_bytes)?;
+                } else if single_target {
+                    write_text_bounded(&format!("{}\n", report.matches.len()), cli.max_bytes)?;
+                } else {
+                    let mut buf = String::new();
+                    for (path, cnt) in &counts {
+                        let _ = writeln!(buf, "{path}:{cnt}");
+                    }
+                    write_text_bounded(&buf, cli.max_bytes)?;
+                }
+            } else if cli.json {
                 write_json_bounded(&serde_json::to_value(&report)?, cli.max_bytes)?;
             } else if files_with_matches {
                 let mut buf = String::new();
@@ -1040,10 +1196,17 @@ fn run() -> Result<()> {
                 }
                 write_text_bounded(&buf, cli.max_bytes)?;
             } else {
-                let multi = arc.entries().len() > 1;
-                let rendered = render_grep_matches(&report.matches, multi, context > 0);
+                let multi = !single_target;
+                let rendered = render_grep_matches(&report.matches, multi, has_context);
                 write_text_bounded(&rendered, cli.max_bytes)?;
             }
+
+            // Q2 / U5: Standard grep/rg exit codes (0 = match found, 1 = no match)
+            return Ok(if any_match {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            });
         }
 
         Commands::Schema { target } => {
@@ -1073,9 +1236,12 @@ fn run() -> Result<()> {
                             let _ = writeln!(buf, "Rows:      {rc}");
                         }
                         let _ = writeln!(buf, "Columns ({}):", columns.len());
-                        for (i, c) in columns.iter().enumerate() {
-                            let _ = writeln!(buf, "  [{i}] {c}");
-                        }
+                        let rows: Vec<Vec<String>> = columns
+                            .iter()
+                            .enumerate()
+                            .map(|(i, c)| vec![format!("[{i}]"), c.clone()])
+                            .collect();
+                        buf.push_str(&format_aligned_rows(&rows, &[true, false], "  "));
                     }
                     EntrySchema::Jsonl {
                         path,
@@ -1095,9 +1261,15 @@ fn run() -> Result<()> {
                         }
                         let _ = writeln!(buf, "Keys ({}): {}", keys.len(), keys.join(", "));
                         let _ = writeln!(buf, "Schema shapes ({}):", schema_shapes.len());
-                        for (i, shape) in schema_shapes.iter().take(12).enumerate() {
-                            let _ = writeln!(buf, "  [{}] {{{}}}", i + 1, shape.join(", "));
-                        }
+                        let rows: Vec<Vec<String>> = schema_shapes
+                            .iter()
+                            .take(12)
+                            .enumerate()
+                            .map(|(i, shape)| {
+                                vec![format!("[{}]", i + 1), format!("{{{}}}", shape.join(", "))]
+                            })
+                            .collect();
+                        buf.push_str(&format_aligned_rows(&rows, &[true, false], "  "));
                         if schema_shapes.len() > 12 {
                             let _ = writeln!(buf, "  ... ({} more shapes)", schema_shapes.len() - 12);
                         }
@@ -1145,7 +1317,6 @@ fn run() -> Result<()> {
                 let mut out_buf = Vec::new();
                 match format {
                     QueryFormat::Jsonl => {
-                        // M15: Serialize keys in exact `res.columns` / `--select` order.
                         for row in &res.rows {
                             out_buf.push(b'{');
                             for (i, (c, v)) in res.columns.iter().zip(row.iter()).enumerate() {
@@ -1172,21 +1343,29 @@ fn run() -> Result<()> {
                             .iter()
                             .map(|r| r.iter().map(json_val_to_display).collect())
                             .collect();
-                        let mut widths: Vec<usize> = res.columns.iter().map(|c| c.len()).collect();
+                        let mut widths: Vec<usize> = res
+                            .columns
+                            .iter()
+                            .map(|c| c.chars().count())
+                            .collect();
                         for r in &str_rows {
                             for (i, cell) in r.iter().enumerate() {
                                 if i < widths.len() {
-                                    widths[i] = widths[i].max(cell.len().min(48));
+                                    widths[i] = widths[i].max(cell.chars().count().min(48));
                                 }
                             }
                         }
-                        // Header
+                        let last_col = res.columns.len().saturating_sub(1);
                         for (i, c) in res.columns.iter().enumerate() {
                             if i > 0 {
                                 out_buf.extend_from_slice(b" | ");
                             }
-                            let pad = format!("{:<width$}", c, width = widths[i]);
-                            out_buf.extend_from_slice(pad.as_bytes());
+                            out_buf.extend_from_slice(c.as_bytes());
+                            if i < last_col {
+                                for _ in c.chars().count()..widths[i] {
+                                    out_buf.push(b' ');
+                                }
+                            }
                         }
                         out_buf.push(b'\n');
                         for (i, &w) in widths.iter().enumerate() {
@@ -1203,9 +1382,13 @@ fn run() -> Result<()> {
                                 if i > 0 {
                                     out_buf.extend_from_slice(b" | ");
                                 }
-                                let w = widths.get(i).copied().unwrap_or(0);
-                                let pad = format!("{:<width$}", cell, width = w);
-                                out_buf.extend_from_slice(pad.as_bytes());
+                                out_buf.extend_from_slice(cell.as_bytes());
+                                if i < last_col {
+                                    let w = widths.get(i).copied().unwrap_or(0);
+                                    for _ in cell.chars().count()..w {
+                                        out_buf.push(b' ');
+                                    }
+                                }
                             }
                             out_buf.push(b'\n');
                         }
@@ -1217,7 +1400,7 @@ fn run() -> Result<()> {
         }
     }
 
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn json_val_to_display(v: &serde_json::Value) -> String {
