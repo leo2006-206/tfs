@@ -13,8 +13,8 @@
 | **Critical** | C1–C9 | 9 | 0 | 9 |
 | **High** | H1–H14 | 14 | 0 | 14 |
 | **Medium** | M1–M15 | 15 | 0 | 15 |
-| **Low / UX & Docs** | U1–U10 | 10 | 4 | 6 |
-| **Total** | | **48** | **4** | **44** |
+| **Low / UX & Docs** | U1–U10 | 10 | 0 | 10 |
+| **Total** | | **48** | **0** | **48** |
 
 ---
 
@@ -169,7 +169,7 @@
 - [x] **U4.** Transform naming mismatch (`log_template` / `front_code` displayed in `info`/`README.md` vs `log` / `frontcode` in CLI `--transform`).
 - [x] **U5.** `tfs grep` Unix convention gaps (exit `0` on no match instead of `1`, missing `-v`, `-c`, `-A`/`-B`, multi-archive `tfs grep pat *.tfs`). *(Exit codes `0`/`1`/`2` + `-v`/`-c`/`-A`/`-B` done; multi-archive deferred.)*
 - [x] **U6.** `tfs ls` vs `tfs find` redundancy and inconsistent flags (`-l`, filters, TSV output).
-- [ ] **U7.** `tfs query` formatting & selection gaps (`--select` comma delimiter prevents commas in column names, table byte-len UTF-8 misalignment & embedded newlines, missing `--count`/`--sort`).
-- [ ] **U8.** Missing high-value operations (stdin packing, single-member unpack to chosen path, multi-archive `verify`/`info`, `-L` short flag on `slice`, inconsistent JSON output shapes).
-- [ ] **U9.** Multi-directory basename collision (`d1/sub` + `d2/sub`) and `.` prefix drop in `tfs pack`.
-- [ ] **U10.** `docs/ARCHITECTURE.md` spec drift (32B trailer layout & `crc32c` vs IEEE CRC32, nonexistent CLI/Python flags, `<128 KB` vs `64 KB` small-file threshold).
+- [x] **U7.** `tfs query` formatting & selection gaps (sanitized embedded `\n`/`\r`/`\t` in `--format table`, repeatable `-s/--select` with `\,` comma escaping, `--count` flag, piping hint in `query --help`; `--sort` intentionally skipped in favor of Unix piping).
+- [x] **U8.** Missing high-value operations (stdin packing `tfs pack - -o out.tfs [--name ...]`, single-member unpack `tfs unpack a.tfs:member -o file`, multi-archive `verify`/`info`, `-L` short flag on `slice`, uniform top-level JSON object wrappers across all `--json` commands).
+- [x] **U9.** Multi-directory basename collision (`d1/sub` + `d2/sub`) disambiguated by shortest distinct parent suffix and `.` prefix resolved cleanly in `tfs pack`.
+- [x] **U10.** `docs/ARCHITECTURE.md` spec synced with actual v1 implementation (32B trailer layout & IEEE CRC32, 64 KB small-file threshold, actual CLI flags & Python API).

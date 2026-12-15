@@ -62,9 +62,23 @@ pub struct PackSummary {
     pub ratio: f64,
 }
 
+/// An in-memory input payload (e.g. stdin) to include in a `.tfs` archive.
+#[derive(Debug, Clone)]
+pub struct MemoryInput {
+    pub archive_path: String,
+    pub data: Vec<u8>,
+    pub mtime_unix_s: i64,
+    pub unix_mode: u32,
+}
+
+enum EntrySource {
+    File(PathBuf),
+    Memory(Vec<u8>),
+}
+
 struct InputItem {
     archive_path: String,
-    source_path: PathBuf,
+    source: EntrySource,
     raw_size: u64,
     mtime_unix_s: i64,
     unix_mode: u32,
@@ -72,7 +86,7 @@ struct InputItem {
 
 struct PreparedEntry {
     archive_path: String,
-    source_path: PathBuf,
+    source: EntrySource,
     raw_size: u64,
     sha256: [u8; 32],
     mtime_unix_s: i64,
@@ -231,13 +245,221 @@ fn create_sibling_tempfile(output: &Path) -> Result<(PathBuf, File)> {
     )))
 }
 
-fn collect_inputs(inputs: &[PathBuf], output_canon: Option<&Path>) -> Result<Vec<InputItem>> {
-    let multi = inputs.len() > 1;
+fn validate_memory_archive_path(raw: &str) -> Result<String> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(TfsError::InvalidFormat(format!(
+            "invalid archive member name: '{raw}'"
+        )));
+    }
+    let mut parts = Vec::new();
+    for c in Path::new(raw).components() {
+        match c {
+            std::path::Component::Normal(seg) => {
+                let s = seg.to_str().ok_or_else(|| {
+                    TfsError::InvalidFormat(format!("non-UTF-8 archive member name: '{raw}'"))
+                })?;
+                parts.push(s);
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(TfsError::InvalidFormat(format!(
+                    "unsafe archive member name rejected: '{raw}'"
+                )));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(TfsError::InvalidFormat(format!(
+            "invalid archive member name (no path components): '{raw}'"
+        )));
+    }
+    Ok(parts.join("/"))
+}
+
+fn extract_normal_utf8_components(path: &Path) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for c in path.components() {
+        if let std::path::Component::Normal(seg) = c {
+            let s = seg.to_str().ok_or_else(|| {
+                TfsError::InvalidFormat(format!(
+                    "non-UTF-8 path component is not supported: {}",
+                    path.display()
+                ))
+            })?;
+            out.push(s.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// Compute collision-free directory prefixes for multi-input `pack` (`U9`),
+/// resolving `.` / `..` cleanly and disambiguating colliding basenames (e.g. `d1/sub` + `d2/sub`)
+/// using the shortest distinct parent suffix.
+fn compute_dir_prefixes(
+    inputs: &[PathBuf],
+    metas: &[fs::Metadata],
+    reserved_top_names: &std::collections::HashSet<String>,
+) -> Result<Vec<Option<String>>> {
+    let mut prefixes: Vec<Option<String>> = vec![None; inputs.len()];
+    let mut dir_indices = Vec::new();
+    let mut dir_chains: HashMap<usize, (Vec<String>, Vec<String>)> = HashMap::new();
+
+    for (idx, (input, meta)) in inputs.iter().zip(metas.iter()).enumerate() {
+        if !meta.is_dir() {
+            continue;
+        }
+        dir_indices.push(idx);
+        let canon = fs::canonicalize(input)?;
+        let canon_comps = extract_normal_utf8_components(&canon)?;
+        let rel_comps = if input.file_name().is_some() {
+            extract_normal_utf8_components(input)?
+        } else {
+            Vec::new()
+        };
+        let primary = if !rel_comps.is_empty() {
+            rel_comps
+        } else if !canon_comps.is_empty() {
+            canon_comps.clone()
+        } else {
+            vec!["root".to_string()]
+        };
+        dir_chains.insert(idx, (primary, canon_comps));
+    }
+
+    if dir_indices.is_empty() {
+        return Ok(prefixes);
+    }
+
+    let suffix_at = |idx: usize, depth: usize| -> String {
+        let (primary, canon) = &dir_chains[&idx];
+        let src = if depth <= primary.len() {
+            primary
+        } else if !canon.is_empty() {
+            canon
+        } else {
+            primary
+        };
+        let take = depth.min(src.len()).max(1);
+        src[src.len() - take..].join("/")
+    };
+
+    let max_depth_of = |idx: usize| -> usize {
+        let (primary, canon) = &dir_chains[&idx];
+        primary.len().max(canon.len()).max(1)
+    };
+
+    let mut depths: HashMap<usize, usize> = dir_indices.iter().map(|&i| (i, 1usize)).collect();
+    let max_iters = dir_indices.iter().map(|&i| max_depth_of(i)).max().unwrap_or(1) + 2;
+
+    for _ in 0..max_iters {
+        let mut counts: HashMap<String, Vec<usize>> = HashMap::new();
+        for &idx in &dir_indices {
+            let p = suffix_at(idx, depths[&idx]);
+            counts.entry(p).or_default().push(idx);
+        }
+        let mut changed = false;
+        for (pref, group) in &counts {
+            let collides_reserved = reserved_top_names.contains(pref);
+            if group.len() > 1 || collides_reserved {
+                for &idx in group {
+                    let cur_d = depths[&idx];
+                    if cur_d < max_depth_of(idx) {
+                        depths.insert(idx, cur_d + 1);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Final pass: if any directories still share an identical prefix (e.g. same dir passed twice),
+    // append deterministic numeric suffixes `_2`, `_3`, ...
+    let mut used: std::collections::HashSet<String> = reserved_top_names.clone();
+    for &idx in &dir_indices {
+        let base = suffix_at(idx, depths[&idx]);
+        let chosen = if !used.contains(&base) {
+            base
+        } else {
+            let mut n = 2usize;
+            loop {
+                let cand = format!("{base}_{n}");
+                if !used.contains(&cand) {
+                    break cand;
+                }
+                n += 1;
+            }
+        };
+        used.insert(chosen.clone());
+        prefixes[idx] = Some(chosen);
+    }
+
+    Ok(prefixes)
+}
+
+fn collect_inputs(
+    inputs: &[PathBuf],
+    memory_inputs: &[MemoryInput],
+    output_canon: Option<&Path>,
+) -> Result<Vec<InputItem>> {
+    let multi = inputs.len() + memory_inputs.len() > 1;
     let mut items = Vec::new();
     let mut seen_paths = HashMap::<String, ()>::new();
 
+    let mut metas = Vec::with_capacity(inputs.len());
+    let mut reserved_top_names = std::collections::HashSet::<String>::new();
+
+    for mem in memory_inputs {
+        let norm = validate_memory_archive_path(&mem.archive_path)?;
+        if let Some(first_seg) = norm.split('/').next() {
+            reserved_top_names.insert(first_seg.to_string());
+        }
+        if seen_paths.insert(norm.clone(), ()).is_some() {
+            return Err(TfsError::InvalidFormat(format!(
+                "duplicate archive path: {norm}"
+            )));
+        }
+        items.push(InputItem {
+            archive_path: norm,
+            raw_size: mem.data.len() as u64,
+            source: EntrySource::Memory(mem.data.clone()),
+            mtime_unix_s: mem.mtime_unix_s,
+            unix_mode: mem.unix_mode & 0o0777,
+        });
+    }
+
     for input in inputs {
         let meta = fs::metadata(input)?;
+        if meta.is_file() {
+            let name = input
+                .file_name()
+                .ok_or_else(|| {
+                    TfsError::InvalidFormat(format!("invalid file path: {}", input.display()))
+                })?
+                .to_str()
+                .ok_or_else(|| {
+                    TfsError::InvalidFormat(format!(
+                        "non-UTF-8 file path is not supported: {}",
+                        input.display()
+                    ))
+                })?
+                .to_string();
+            reserved_top_names.insert(name);
+        }
+        metas.push(meta);
+    }
+
+    let dir_prefixes = if multi {
+        compute_dir_prefixes(inputs, &metas, &reserved_top_names)?
+    } else {
+        vec![None; inputs.len()]
+    };
+
+    for (idx, (input, meta)) in inputs.iter().zip(metas.iter()).enumerate() {
         let input_canon = fs::canonicalize(input).ok();
         if let (Some(out_c), Some(in_c)) = (output_canon, input_canon.as_deref()) {
             if out_c == in_c {
@@ -269,29 +491,13 @@ fn collect_inputs(inputs: &[PathBuf], output_canon: Option<&Path>) -> Result<Vec
             }
             items.push(InputItem {
                 archive_path: name,
-                source_path: input.clone(),
+                source: EntrySource::File(input.clone()),
                 raw_size: meta.len(),
-                mtime_unix_s: extract_mtime(&meta),
-                unix_mode: extract_mode(&meta),
+                mtime_unix_s: extract_mtime(meta),
+                unix_mode: extract_mode(meta),
             });
         } else if meta.is_dir() {
-            let dir_prefix = if multi {
-                match input.file_name() {
-                    Some(n) => Some(
-                        n.to_str()
-                            .ok_or_else(|| {
-                                TfsError::InvalidFormat(format!(
-                                    "non-UTF-8 directory name is not supported: {}",
-                                    input.display()
-                                ))
-                            })?
-                            .to_string(),
-                    ),
-                    None => None,
-                }
-            } else {
-                None
-            };
+            let dir_prefix = dir_prefixes[idx].as_deref();
 
             let mut dir_files = Vec::new();
             for dent in WalkDir::new(input).follow_links(false) {
@@ -310,7 +516,7 @@ fn collect_inputs(inputs: &[PathBuf], output_canon: Option<&Path>) -> Result<Vec
                     .strip_prefix(input)
                     .map_err(|e| TfsError::InvalidFormat(e.to_string()))?;
                 let rel_norm = normalize_rel_path(rel)?;
-                let archive_path = match &dir_prefix {
+                let archive_path = match dir_prefix {
                     Some(pref) if !pref.is_empty() => format!("{pref}/{rel_norm}"),
                     _ => rel_norm,
                 };
@@ -319,7 +525,7 @@ fn collect_inputs(inputs: &[PathBuf], output_canon: Option<&Path>) -> Result<Vec
                     .map_err(|e| TfsError::Io(std::io::Error::other(e.to_string())))?;
                 dir_files.push(InputItem {
                     archive_path,
-                    source_path: dent.into_path(),
+                    source: EntrySource::File(dent.into_path()),
                     raw_size: fmeta.len(),
                     mtime_unix_s: extract_mtime(&fmeta),
                     unix_mode: extract_mode(&fmeta),
@@ -360,27 +566,32 @@ fn normalize_rel_path(rel: &Path) -> Result<String> {
     Ok(parts.join("/"))
 }
 
-/// Re-read an uncached source file while verifying size & SHA-256 against the Step 1 snapshot (`M8`).
+/// Re-read an uncached source entry while verifying size & SHA-256 against the Step 1 snapshot (`M8`).
 fn read_verified_source(entry: &PreparedEntry) -> Result<Vec<u8>> {
-    let data = fs::read(&entry.source_path)?;
-    if data.len() as u64 != entry.raw_size {
-        return Err(TfsError::Io(std::io::Error::other(format!(
-            "source file '{}' changed size during pack (was {} B, now {} B)",
-            entry.source_path.display(),
-            entry.raw_size,
-            data.len()
-        ))));
+    match &entry.source {
+        EntrySource::Memory(buf) => Ok(buf.clone()),
+        EntrySource::File(source_path) => {
+            let data = fs::read(source_path)?;
+            if data.len() as u64 != entry.raw_size {
+                return Err(TfsError::Io(std::io::Error::other(format!(
+                    "source file '{}' changed size during pack (was {} B, now {} B)",
+                    source_path.display(),
+                    entry.raw_size,
+                    data.len()
+                ))));
+            }
+            let mut hasher = Sha256::new();
+            hasher.update(&data);
+            let got: [u8; 32] = hasher.finalize().into();
+            if got != entry.sha256 {
+                return Err(TfsError::Io(std::io::Error::other(format!(
+                    "source file '{}' was modified concurrently during pack",
+                    source_path.display()
+                ))));
+            }
+            Ok(data)
+        }
     }
-    let mut hasher = Sha256::new();
-    hasher.update(&data);
-    let got: [u8; 32] = hasher.finalize().into();
-    if got != entry.sha256 {
-        return Err(TfsError::Io(std::io::Error::other(format!(
-            "source file '{}' was modified concurrently during pack",
-            entry.source_path.display()
-        ))));
-    }
-    Ok(data)
 }
 
 fn extract_mtime(meta: &fs::Metadata) -> i64 {
@@ -556,6 +767,17 @@ pub fn pack_paths(
     registry: Arc<CodecRegistry>,
     opts: &PackOptions,
 ) -> Result<PackSummary> {
+    pack_paths_and_memory(inputs, &[], output, registry, opts)
+}
+
+/// Pack filesystem paths and/or in-memory payloads (e.g. stdin) into a unified `.tfs` archive.
+pub fn pack_paths_and_memory(
+    inputs: &[PathBuf],
+    memory_inputs: &[MemoryInput],
+    output: &Path,
+    registry: Arc<CodecRegistry>,
+    opts: &PackOptions,
+) -> Result<PackSummary> {
     let codec = registry.get(&opts.codec_id)?;
     if output.is_dir() {
         return Err(TfsError::InvalidFormat(format!(
@@ -564,7 +786,7 @@ pub fn pack_paths(
         )));
     }
     let output_canon = resolve_canonical_path(output);
-    let items = collect_inputs(inputs, output_canon.as_deref())?;
+    let items = collect_inputs(inputs, memory_inputs, output_canon.as_deref())?;
     let single_file_archive = items.len() == 1;
     let cache_limit = opts.small_file_threshold;
 
@@ -573,7 +795,10 @@ pub fn pack_paths(
         items
             .into_par_iter()
             .map(|mut item| {
-                let data = fs::read(&item.source_path)?;
+                let (data, is_mem) = match &item.source {
+                    EntrySource::File(p) => (fs::read(p)?, false),
+                    EntrySource::Memory(b) => (b.clone(), true),
+                };
                 item.raw_size = data.len() as u64;
                 let mut hasher = Sha256::new();
                 hasher.update(&data);
@@ -584,7 +809,7 @@ pub fn pack_paths(
                 } else {
                     None
                 };
-                let cached = if data.len() <= cache_limit {
+                let cached = if !is_mem && data.len() <= cache_limit {
                     Some(data)
                 } else {
                     None
@@ -616,7 +841,7 @@ pub fn pack_paths(
         };
         prepared.push(PreparedEntry {
             archive_path: item.archive_path,
-            source_path: item.source_path,
+            source: item.source,
             raw_size: item.raw_size,
             sha256,
             mtime_unix_s: item.mtime_unix_s,

@@ -14,12 +14,14 @@ DATA_DIR = ROOT / "bench" / "datasets"
 RESULTS_DIR = ROOT / "bench" / "results"
 
 
-def run_timed(cmd, shell=False, repeat=3) -> tuple[float, subprocess.CompletedProcess]:
+def run_timed(cmd, shell=False, repeat=3, ok_codes=(0,)) -> tuple[float, subprocess.CompletedProcess]:
     best = float("inf")
     last = None
     for _ in range(repeat):
         t0 = time.perf_counter()
-        cp = subprocess.run(cmd, capture_output=True, text=True, check=True, shell=shell)
+        cp = subprocess.run(cmd, capture_output=True, text=True, shell=shell)
+        if cp.returncode not in ok_codes:
+            raise subprocess.CalledProcessError(cp.returncode, cmd, output=cp.stdout, stderr=cp.stderr)
         dt = (time.perf_counter() - t0) * 1000.0
         if dt < best:
             best = dt
@@ -122,7 +124,7 @@ def main():
         for k, label in greps:
             needle = label.split(" ")[0]
             base_ms, _ = run_timed(f"zstd -dc '{zst_paths[k]}' | grep -F '{needle}' >/dev/null || true", shell=True)
-            tfs_ms, cp = run_timed([str(TFS), "grep", "-F", needle, str(tfs_paths[k])])
+            tfs_ms, cp = run_timed([str(TFS), "grep", "-F", needle, str(tfs_paths[k])], ok_codes=(0, 1))
             cnt = len(cp.stdout.splitlines())
             lines.append(f"| `{datasets[k].name}` (`{label}`) | {base_ms:.1f} ms | **{tfs_ms:.1f} ms** | {cnt} |")
 

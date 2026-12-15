@@ -1053,6 +1053,372 @@ fn m15_query_format_jsonl_preserves_select_order() {
     let _ = fs::remove_dir_all(&td);
 }
 
+// ============================================================================
+// PHASE 3 UX PASS 2: U7, U8, U9 REGRESSIONS
+// ============================================================================
+
+#[test]
+fn u7_query_table_sanitization_escaped_select_count_and_help() {
+    let td = temp_dir("u7");
+    let csv = td.join("weird.csv");
+    let arc = td.join("weird.tfs");
+    fs::write(
+        &csv,
+        concat!(
+            "\"city,state\",note,score\n",
+            "\"Austin, TX\",\"line1\nline2\tval\",10\n",
+            "\"Boston, MA\",\"ok\r\nnext\",20\n",
+            "\"Denver, CO\",\"clean\",30\n",
+            "\"Miami, FL\",\"fine\",40\n",
+            "\"Seattle, WA\",\"good\",50\n",
+            "\"Portland, OR\",\"ok\",60\n",
+            "\"Chicago, IL\",\"ok\",70\n",
+            "\"Atlanta, GA\",\"ok\",80\n",
+            "\"Dallas, TX\",\"ok\",90\n",
+            "\"Phoenix, AZ\",\"ok\",100\n",
+        ),
+    )
+    .unwrap();
+    assert!(Command::new(tfs_bin())
+        .args([
+            "pack",
+            csv.to_str().unwrap(),
+            "-o",
+            arc.to_str().unwrap(),
+            "--transform",
+            "tabular",
+        ])
+        .status()
+        .unwrap()
+        .success());
+
+    // 1. Table mode sanitizes embedded \n, \r, \t so each row stays on a single line
+    let tbl = Command::new(tfs_bin())
+        .args(["query", arc.to_str().unwrap(), "--format", "table"])
+        .output()
+        .unwrap();
+    assert!(tbl.status.success(), "stderr={}", String::from_utf8_lossy(&tbl.stderr));
+    let tbl_str = String::from_utf8(tbl.stdout).unwrap();
+    let tbl_lines: Vec<&str> = tbl_str.lines().collect();
+    assert_eq!(tbl_lines.len(), 2 + 10, "multiline cell broke table layout:\n{}", tbl_str);
+    assert!(tbl_str.contains("line1\\nline2\\tval"), "expected escaped newline/tab in table:\n{}", tbl_str);
+    assert!(tbl_str.contains("ok\\r\\nnext"), "expected escaped CRLF in table:\n{}", tbl_str);
+
+    // 2. Escaped comma in --select & repeatable -s
+    let sel1 = Command::new(tfs_bin())
+        .args([
+            "query",
+            arc.to_str().unwrap(),
+            "--select",
+            "city\\,state,score",
+            "--where",
+            "score >= 80",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(sel1.status.success(), "stderr={}", String::from_utf8_lossy(&sel1.stderr));
+    let v1: serde_json::Value = serde_json::from_slice(&sel1.stdout).unwrap();
+    assert_eq!(v1["columns"], serde_json::json!(["city,state", "score"]));
+    assert_eq!(v1["rows"].as_array().unwrap().len(), 3);
+
+    let sel2 = Command::new(tfs_bin())
+        .args([
+            "query",
+            arc.to_str().unwrap(),
+            "-s",
+            "city\\,state",
+            "-s",
+            "score",
+            "--limit",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(sel2.status.success(), "stderr={}", String::from_utf8_lossy(&sel2.stderr));
+    let v2: serde_json::Value = serde_json::from_slice(&sel2.stdout).unwrap();
+    assert_eq!(v2["columns"], serde_json::json!(["city,state", "score"]));
+    assert_eq!(v2["rows"][0][0], "Austin, TX");
+
+    // 3. --count in text and --json modes
+    let cnt_txt = Command::new(tfs_bin())
+        .args(["query", arc.to_str().unwrap(), "--where", "score >= 80", "--count"])
+        .output()
+        .unwrap();
+    assert!(cnt_txt.status.success());
+    assert_eq!(String::from_utf8(cnt_txt.stdout).unwrap().trim(), "3");
+
+    let cnt_json = Command::new(tfs_bin())
+        .args([
+            "query",
+            arc.to_str().unwrap(),
+            "--where",
+            "score >= 80",
+            "--count",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(cnt_json.status.success());
+    let cj: serde_json::Value = serde_json::from_slice(&cnt_json.stdout).unwrap();
+    assert_eq!(cj["count"], 3);
+    assert!(cj["stats"].is_object());
+
+    // 4. query --help includes piping hint
+    let help = Command::new(tfs_bin())
+        .args(["query", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let help_str = String::from_utf8(help.stdout).unwrap();
+    assert!(
+        help_str.contains("PIPING:") && (help_str.contains("pipe") || help_str.contains("Pipe")),
+        "expected piping note in query --help:\n{}",
+        help_str
+    );
+
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn u8_stdin_pack_member_unpack_multi_verify_info_slice_short_and_json_objects() {
+    let td = temp_dir("u8");
+
+    // 1. Stdin packing with --name and default name
+    let stdin_arc = td.join("from_stdin.tfs");
+    let mut child = Command::new(tfs_bin())
+        .args([
+            "pack",
+            "-",
+            "-o",
+            stdin_arc.to_str().unwrap(),
+            "--name",
+            "stream/hello.txt",
+            "--verify",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"line1\nline2\nline3\nline4\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "stdin pack failed: {}", String::from_utf8_lossy(&out.stderr));
+
+    let cat_out = Command::new(tfs_bin())
+        .args(["cat", stdin_arc.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(cat_out.stdout, b"line1\nline2\nline3\nline4\n");
+
+    let ls_json = Command::new(tfs_bin())
+        .args(["ls", stdin_arc.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(ls_json.status.success());
+    let ls_v: serde_json::Value = serde_json::from_slice(&ls_json.stdout).unwrap();
+    assert!(ls_v.is_object(), "ls --json must be top-level object: {}", ls_v);
+    assert_eq!(ls_v["entries"][0]["path"], "stream/hello.txt");
+
+    // Reject --name without stdin
+    let dummy_f = td.join("dummy.txt");
+    fs::write(&dummy_f, b"abc\n").unwrap();
+    assert_clean_error(
+        &[
+            "pack",
+            dummy_f.to_str().unwrap(),
+            "-o",
+            td.join("bad.tfs").to_str().unwrap(),
+            "--name",
+            "foo.txt",
+        ],
+        Duration::from_secs(3),
+    );
+
+    // 2. Short flag -L on slice + consistent JSON object for head/tail/slice/wc/codecs
+    let slice_out = Command::new(tfs_bin())
+        .args(["slice", "-L", "2:3", stdin_arc.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(slice_out.status.success(), "slice -L failed: {}", String::from_utf8_lossy(&slice_out.stderr));
+    let sv: serde_json::Value = serde_json::from_slice(&slice_out.stdout).unwrap();
+    assert!(sv.is_object());
+    assert_eq!(sv["lines"].as_array().unwrap().len(), 2);
+    assert_eq!(sv["lines"][0]["line"], 2);
+    assert_eq!(sv["lines"][0]["text"], "line2");
+
+    let codecs_out = Command::new(tfs_bin()).args(["codecs", "--json"]).output().unwrap();
+    assert!(codecs_out.status.success());
+    let cv: serde_json::Value = serde_json::from_slice(&codecs_out.stdout).unwrap();
+    assert!(cv.is_object() && cv["codecs"].is_array());
+
+    let wc_out = Command::new(tfs_bin())
+        .args(["wc", stdin_arc.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(wc_out.status.success());
+    let wv: serde_json::Value = serde_json::from_slice(&wc_out.stdout).unwrap();
+    assert!(wv.is_object() && wv["files"].is_array() && wv["total"]["lines"] == 4);
+
+    // 3. Single-member unpack to chosen file path (with overwrite protection)
+    let bundle_dir = td.join("bundle_src");
+    fs::create_dir_all(bundle_dir.join("sub")).unwrap();
+    fs::write(bundle_dir.join("sub/a.txt"), b"alpha_content\n").unwrap();
+    fs::write(bundle_dir.join("sub/b.txt"), b"beta_content\n").unwrap();
+    let bundle_arc = td.join("bundle.tfs");
+    assert!(Command::new(tfs_bin())
+        .args(["pack", bundle_dir.to_str().unwrap(), "-o", bundle_arc.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+
+    let target_member = format!("{}:sub/b.txt", bundle_arc.display());
+    let chosen_file = td.join("nested_out/picked.txt");
+    let up = Command::new(tfs_bin())
+        .args(["unpack", &target_member, "-o", chosen_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(up.status.success(), "member unpack failed: {}", String::from_utf8_lossy(&up.stderr));
+    assert_eq!(fs::read(&chosen_file).unwrap(), b"beta_content\n");
+
+    // Refuses overwrite without --force, succeeds with --force
+    assert_clean_error(
+        &["unpack", &target_member, "-o", chosen_file.to_str().unwrap()],
+        Duration::from_secs(3),
+    );
+    let up_force = Command::new(tfs_bin())
+        .args(["unpack", &target_member, "-o", chosen_file.to_str().unwrap(), "--force"])
+        .output()
+        .unwrap();
+    assert!(up_force.status.success());
+
+    // 4. Multi-archive verify & info (both valid, and with one corrupted archive)
+    let multi_info = Command::new(tfs_bin())
+        .args(["info", stdin_arc.to_str().unwrap(), bundle_arc.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(multi_info.status.success());
+    let miv: serde_json::Value = serde_json::from_slice(&multi_info.stdout).unwrap();
+    assert!(miv.is_object() && miv["archives"].as_array().unwrap().len() == 2);
+
+    let multi_ver_ok = Command::new(tfs_bin())
+        .args(["verify", stdin_arc.to_str().unwrap(), bundle_arc.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(multi_ver_ok.status.success());
+    let mvv: serde_json::Value = serde_json::from_slice(&multi_ver_ok.stdout).unwrap();
+    assert_eq!(mvv["ok"], true);
+    assert_eq!(mvv["archives"].as_array().unwrap().len(), 2);
+
+    let bad_arc = td.join("corrupt.tfs");
+    fs::write(&bad_arc, b"not a valid tfs archive at all").unwrap();
+    let multi_ver_bad = Command::new(tfs_bin())
+        .args(["verify", stdin_arc.to_str().unwrap(), bad_arc.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(!multi_ver_bad.status.success());
+    let mvb: serde_json::Value = serde_json::from_slice(&multi_ver_bad.stdout).unwrap();
+    assert_eq!(mvb["ok"], false);
+    assert_eq!(mvb["archives"][0]["ok"], true);
+    assert_eq!(mvb["archives"][1]["ok"], false);
+
+    // 5. --per-file --json returns top-level object {"archives": [...]}
+    let pf_out = Command::new(tfs_bin())
+        .args(["pack", dummy_f.to_str().unwrap(), "--per-file", "--json"])
+        .output()
+        .unwrap();
+    assert!(pf_out.status.success());
+    let pfv: serde_json::Value = serde_json::from_slice(&pf_out.stdout).unwrap();
+    assert!(pfv.is_object() && pfv["archives"].as_array().unwrap().len() == 1);
+
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn u9_pack_dir_basename_collision_and_dot_prefix() {
+    let td = temp_dir("u9");
+
+    // 1. Multi-directory basename collision: region_a/logs + region_b/logs
+    let d1 = td.join("region_a/logs");
+    let d2 = td.join("region_b/logs");
+    fs::create_dir_all(&d1).unwrap();
+    fs::create_dir_all(&d2).unwrap();
+    fs::write(d1.join("app.log"), b"from_region_a\n").unwrap();
+    fs::write(d2.join("app.log"), b"from_region_b\n").unwrap();
+
+    let col_arc = td.join("colliding.tfs");
+    let st = Command::new(tfs_bin())
+        .args([
+            "pack",
+            d1.to_str().unwrap(),
+            d2.to_str().unwrap(),
+            "-o",
+            col_arc.to_str().unwrap(),
+            "--verify",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        st.status.success(),
+        "colliding dir basename pack failed: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+
+    let ls_out = Command::new(tfs_bin())
+        .args(["ls", col_arc.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let listing = String::from_utf8(ls_out.stdout).unwrap();
+    assert!(
+        listing.contains("region_a/logs/app.log") && listing.contains("region_b/logs/app.log"),
+        "expected disambiguated prefixes, got:\n{}",
+        listing
+    );
+
+    // 2. Packing `.` together with an external file sharing the same basename (`extra.txt`)
+    let proj = td.join("myproj");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(proj.join("extra.txt"), b"inside_proj\n").unwrap();
+    fs::write(td.join("extra.txt"), b"outside_proj\n").unwrap();
+    let dot_arc = td.join("dot_bundle.tfs");
+
+    let dot_pack = Command::new(tfs_bin())
+        .current_dir(&proj)
+        .args([
+            "pack",
+            ".",
+            "../extra.txt",
+            "-o",
+            dot_arc.to_str().unwrap(),
+            "--verify",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dot_pack.status.success(),
+        "packing '.' + '../extra.txt' failed: {}",
+        String::from_utf8_lossy(&dot_pack.stderr)
+    );
+    let dot_ls = Command::new(tfs_bin())
+        .args(["ls", dot_arc.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let dot_listing = String::from_utf8(dot_ls.stdout).unwrap();
+    assert!(
+        dot_listing.contains("myproj/extra.txt") && dot_listing.lines().any(|l| l == "extra.txt"),
+        "expected 'myproj/extra.txt' and 'extra.txt', got:\n{}",
+        dot_listing
+    );
+
+    let _ = fs::remove_dir_all(&td);
+}
+
 // Keep BTreeMap import used cleanly if needed
 #[allow(dead_code)]
 fn _dummy(_m: BTreeMap<String, String>) {}

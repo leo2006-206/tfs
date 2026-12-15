@@ -1,10 +1,14 @@
-# Session Handoff — `tfs` Audit Remediation (Final UX `U7`–`U10` + Phase 4 Next)
+# Session Handoff — `tfs` Audit Remediation (COMPLETE — 48/48 Resolved)
 
 **Workspace:** `/home/leowong/Project/text-files-saver/gemini` (git-initialized; do NOT touch sibling `../claude/`).
-**Current State:** Milestones 1–6 + **Phase 1 (`C1`–`C9`, `H13`–`H14`)** + **Phase 2 (`H1`–`H12`, `M7`, `M14`, Q3)** + **Phase 3 Medium (`M1`–`M6`, `M8`–`M13`, `M15`)** + **UX Pass 1 (`U1`–`U6` + width-aligned CLI outputs)** are all complete, verified, and committed (`d1e5477`).
-- **Issue Tracker (`docs/AUDIT_ISSUES.md`):** **44 / 48 fixed** (`9/9` Critical, `14/14` High, `15/15` Medium, `6/10` Low/UX).
-- **Test Suite:** **69 / 69 automated tests 100% GREEN** with zero compiler warnings across `tfs-core`, `tfs-cli`, and `tfs-py`.
-- **Next Goal:** Confirm user preferences on the remaining 4 UX/Docs items (**`U7`–`U10`**), implement the approved ones, then run **Phase 4 Final Verification** (full tests + Tier A benchmarks `bench/bench_m3.py`, `bench/bench_m4.py` + `docs/STATUS.md` update).
+**Current State:** Milestones 1–6 + **Phase 1 (`C1`–`C9`, `H13`–`H14`)** + **Phase 2 (`H1`–`H12`, `M7`, `M14`, Q3)** + **Phase 3 (`M1`–`M15`, `U1`–`U10`)** + **Phase 4 Final Verification** are all complete and verified.
+- **Issue Tracker (`docs/AUDIT_ISSUES.md`):** **48 / 48 fixed** (`9/9` Critical, `14/14` High, `15/15` Medium, `10/10` Low/UX & Docs).
+- **Test Suite:** **72 / 72 automated tests 100% GREEN** (`62` Rust + `10` Python) with zero compiler warnings across `tfs-core`, `tfs-cli`, and `tfs-py`.
+- **Benchmarks:** Tier A benchmarks (`bench/bench_m3.py`, `bench/bench_m4.py`) re-run and verified with zero compression-ratio or query-latency regressions.
+- **Next Work (Optional Post-v1 Roadmap — see `docs/STATUS.md`):**
+  1. Intra-chunk `seek_table` & column `zone_maps` for sub-chunk random access and predicate pushdown.
+  2. Crash-safe streaming append (`tfs append`) via `prev_footer_offset`.
+  3. Zero-copy Arrow / DuckDB integration in `tfs-py`.
 
 ---
 

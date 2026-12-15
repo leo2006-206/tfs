@@ -7,4 +7,6 @@ pub use format::{
     sha256_hex,
 };
 pub use reader::{Archive, VerifyReport};
-pub use writer::{count_logical_lines, pack_paths, PackOptions, PackSummary};
+pub use writer::{
+    count_logical_lines, pack_paths, pack_paths_and_memory, MemoryInput, PackOptions, PackSummary,
+};

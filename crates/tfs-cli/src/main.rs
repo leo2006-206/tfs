@@ -1,20 +1,22 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as FmtWrite;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use tfs_core::container::pack_paths;
+use tfs_core::container::{pack_paths, pack_paths_and_memory};
 use tfs_core::ops::{
     archive_info, cat_entry, find_entries, grep_archive, head_lines, slice_lines, tail_lines,
-    unpack_archive_with_options, wc_entries, FindFilter, GrepMatch, GrepOptions,
+    unpack_archive_with_options, unpack_entry_to_file, wc_entries, ArchiveInfo, FindFilter,
+    GrepMatch, GrepOptions,
 };
 use tfs_core::{
     inspect_schema, query_entry, Archive, CodecOptions, CodecRegistry, DetectedKind, EntrySchema,
-    PackOptions, QueryOptions, RoundtripMode, TransformPolicy,
+    MemoryInput, PackOptions, QueryOptions, RoundtripMode, TransformPolicy,
 };
 
 #[derive(Parser)]
@@ -116,15 +118,19 @@ enum Commands {
     /// List registered compression codec adapters
     Codecs,
 
-    /// Pack one or more files or directory trees into a .tfs archive
+    /// Pack one or more files, directory trees, or stdin (`-`) into a .tfs archive
     Pack {
-        /// Input file(s) or directory path(s)
+        /// Input file(s), directory path(s), or '-' to read from stdin
         #[arg(required = true)]
         inputs: Vec<PathBuf>,
 
-        /// Output .tfs archive path (defaults to <input>.tfs for a single input)
+        /// Output .tfs archive path (defaults to <input>.tfs for a single filesystem input)
         #[arg(short, long)]
         output: Option<PathBuf>,
+
+        /// Archive member name when reading from stdin ('-') [default: stdin]
+        #[arg(long)]
+        name: Option<String>,
 
         /// Compress each input file 1-to-1 into <file>.tfs
         #[arg(long)]
@@ -167,17 +173,17 @@ enum Commands {
         verify: bool,
     },
 
-    /// Unpack all or glob-filtered entries from a .tfs archive
+    /// Unpack an archive into a directory, or a single `archive.tfs:member` to a file path
     Unpack {
-        /// Archive path (.tfs)
-        archive: PathBuf,
+        /// Archive path (.tfs) or `archive.tfs:member`
+        target: String,
 
         #[command(flatten)]
         glob_args: GlobArgs,
 
-        /// Destination directory
-        #[arg(short, long, default_value = ".")]
-        output: PathBuf,
+        /// Destination directory (default: '.') or output file path when unpacking `archive.tfs:member`
+        #[arg(short, long)]
+        output: Option<PathBuf>,
 
         /// Skip SHA-256 verification during extraction
         #[arg(long)]
@@ -188,16 +194,18 @@ enum Commands {
         force: bool,
     },
 
-    /// Verify block CRC32 checksums and strict SHA-256 digests
+    /// Verify block CRC32 checksums and strict SHA-256 digests for one or more archives
     Verify {
-        /// Archive path (.tfs)
-        archive: PathBuf,
+        /// Archive path(s) (.tfs)
+        #[arg(required = true)]
+        archives: Vec<PathBuf>,
     },
 
     /// Show archive statistics, compression ratio, codecs, and content kinds
     Info {
-        /// Archive path (.tfs)
-        archive: PathBuf,
+        /// Archive path(s) (.tfs)
+        #[arg(required = true)]
+        archives: Vec<PathBuf>,
     },
 
     /// List and filter entries inside a .tfs archive (alias: find)
@@ -274,7 +282,7 @@ enum Commands {
         target: String,
 
         /// Line range in START:END format (1-based inclusive)
-        #[arg(long)]
+        #[arg(short = 'L', long)]
         lines: String,
 
         /// Prefix each line with its 1-based line number
@@ -350,12 +358,15 @@ enum Commands {
     },
 
     /// Run a column/field-pruned structured query over CSV/TSV or JSONL
+    #[command(
+        after_help = "PIPING:\n  Pipe `--format csv` or `--format jsonl` into external tools for sorting or aggregation (e.g. `tfs query data.csv.tfs -f csv | sort` or `-f jsonl | jq ...`)."
+    )]
     Query {
         /// Target archive or `archive.tfs:member`
         target: String,
 
-        /// Comma-separated columns or dotted JSONL fields to select (default: all)
-        #[arg(short = 's', long = "select", value_delimiter = ',')]
+        /// Columns or dotted JSONL fields to select (comma-separated, repeatable; escape literal commas as `\,`)
+        #[arg(short = 's', long = "select")]
         select: Vec<String>,
 
         /// Filter expression (e.g. "site == 'om1' and latency_ms > 500")
@@ -366,7 +377,11 @@ enum Commands {
         #[arg(short = 'n', long)]
         limit: Option<usize>,
 
-        /// Output format (ignored when global --json is set)
+        /// Print only the count of matching rows
+        #[arg(short = 'c', long)]
+        count: bool,
+
+        /// Output format (ignored when global --json or --count is set)
         #[arg(short = 'f', long, value_enum, default_value = "table")]
         format: QueryFormat,
 
@@ -554,6 +569,130 @@ fn write_json_bounded(val: &serde_json::Value, max_bytes: Option<usize>) -> Resu
     Ok(())
 }
 
+/// Parse repeatable `--select` arguments supporting comma-separated lists and `\,` / `\\` escapes (`U7`).
+fn parse_select_args(raw_args: &[String]) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for raw in raw_args {
+        let mut cur = String::new();
+        let mut chars = raw.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.peek().copied() {
+                    Some(',') => {
+                        chars.next();
+                        cur.push(',');
+                    }
+                    Some('\\') => {
+                        chars.next();
+                        cur.push('\\');
+                    }
+                    _ => cur.push('\\'),
+                }
+            } else if ch == ',' {
+                if cur.is_empty() {
+                    bail!("empty column name in --select '{raw}'");
+                }
+                out.push(std::mem::take(&mut cur));
+            } else {
+                cur.push(ch);
+            }
+        }
+        if cur.is_empty() {
+            bail!("empty column name in --select '{raw}'");
+        }
+        out.push(cur);
+    }
+    Ok(out)
+}
+
+/// Sanitize embedded control characters (`\n`, `\r`, `\t`, etc.) for single-line `--format table` rendering (`U7`).
+fn sanitize_table_cell(s: &str) -> String {
+    if !s.chars().any(|c| c.is_control()) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{{{:02x}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn render_archive_info(info: &ArchiveInfo) -> String {
+    let mut buf = String::new();
+    let _ = writeln!(buf, "Archive:  {}", info.path);
+    let _ = writeln!(
+        buf,
+        "Format:   v{} ({}) | default codec: {}",
+        info.format_version, info.creator, info.default_codec
+    );
+    let _ = writeln!(
+        buf,
+        "Size:     {} -> {} ({:.2}x)",
+        fmt_bytes(info.raw_bytes),
+        fmt_bytes(info.archive_bytes),
+        info.ratio
+    );
+    let _ = writeln!(
+        buf,
+        "Layout:   {} entries ({} dedup), {} blocks, {} dicts",
+        info.entries, info.dedup_entries, info.blocks, info.dicts
+    );
+    if !info.by_kind.is_empty() {
+        let _ = writeln!(buf, "Kinds:");
+        let rows: Vec<Vec<String>> = info
+            .by_kind
+            .iter()
+            .map(|(k, ks)| {
+                vec![
+                    k.clone(),
+                    format!("{} files", ks.files),
+                    fmt_bytes(ks.raw_bytes),
+                ]
+            })
+            .collect();
+        buf.push_str(&format_aligned_rows(&rows, &[false, true, true], "  "));
+    }
+    if !info.by_transform.is_empty() {
+        let _ = writeln!(buf, "Transforms:");
+        let rows: Vec<Vec<String>> = info
+            .by_transform
+            .iter()
+            .map(|(t, cnt)| vec![t.clone(), format!("{cnt} chunks")])
+            .collect();
+        buf.push_str(&format_aligned_rows(&rows, &[false, true], "  "));
+    }
+    if !info.by_codec.is_empty() {
+        let _ = writeln!(buf, "Codecs:");
+        let rows: Vec<Vec<String>> = info
+            .by_codec
+            .iter()
+            .map(|(c, cs)| {
+                let r = if cs.comp_bytes > 0 {
+                    cs.raw_bytes as f64 / cs.comp_bytes as f64
+                } else {
+                    0.0
+                };
+                vec![
+                    c.clone(),
+                    format!("{} blocks", cs.blocks),
+                    format!("{} -> {}", fmt_bytes(cs.raw_bytes), fmt_bytes(cs.comp_bytes)),
+                    format!("({r:.2}x)"),
+                ]
+            })
+            .collect();
+        buf.push_str(&format_aligned_rows(&rows, &[false, true, true, true], "  "));
+    }
+    buf
+}
+
 fn print_lines_bounded(
     lines: &[(u64, String)],
     line_numbers: bool,
@@ -561,7 +700,11 @@ fn print_lines_bounded(
     max_bytes: Option<usize>,
 ) -> Result<()> {
     if as_json {
-        return write_json_bounded(&serde_json::to_value(lines)?, max_bytes);
+        let items: Vec<serde_json::Value> = lines
+            .iter()
+            .map(|(no, text)| serde_json::json!({"line": no, "text": text}))
+            .collect();
+        return write_json_bounded(&serde_json::json!({"lines": items}), max_bytes);
     }
     let mut written = 0usize;
     let mut stdout = io::stdout().lock();
@@ -695,7 +838,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 })
                 .collect();
             if cli.json {
-                write_json_bounded(&serde_json::to_value(&list)?, cli.max_bytes)?;
+                write_json_bounded(&serde_json::json!({"codecs": list}), cli.max_bytes)?;
             } else {
                 let rows: Vec<Vec<String>> = list
                     .iter()
@@ -714,6 +857,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Pack {
             inputs,
             output,
+            name,
             per_file,
             codec,
             level,
@@ -727,6 +871,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
         } => {
             if per_file && output.is_some() {
                 bail!("cannot combine --per-file with --output (-o)");
+            }
+            let stdin_count = inputs.iter().filter(|p| p.as_os_str() == "-").count();
+            if stdin_count > 1 {
+                bail!("stdin ('-') can only be specified once");
+            }
+            if stdin_count == 0 && name.is_some() {
+                bail!("--name can only be used when packing from stdin ('-')");
+            }
+            if stdin_count > 0 && per_file {
+                bail!("cannot combine --per-file with stdin ('-')");
             }
             if block_size_kib == 0 {
                 bail!("--block-size-kib must be >= 1");
@@ -773,7 +927,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     summaries.push(sum);
                 }
                 if cli.json {
-                    write_json_bounded(&serde_json::to_value(&summaries)?, cli.max_bytes)?;
+                    write_json_bounded(&serde_json::json!({"archives": summaries}), cli.max_bytes)?;
                 } else {
                     let mut buf = String::new();
                     for s in summaries {
@@ -787,6 +941,43 @@ fn run(cli: Cli) -> Result<ExitCode> {
                         );
                     }
                     write_text_bounded(&buf, cli.max_bytes)?;
+                }
+            } else if stdin_count > 0 {
+                let out_path = output.ok_or_else(|| {
+                    anyhow::anyhow!("--output <file.tfs> is required when packing from stdin ('-')")
+                })?;
+                let mut buf = Vec::new();
+                io::stdin().lock().read_to_end(&mut buf)?;
+                let now_s = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let mem = MemoryInput {
+                    archive_path: name.unwrap_or_else(|| "stdin".to_string()),
+                    data: buf,
+                    mtime_unix_s: now_s,
+                    unix_mode: 0o644,
+                };
+                let fs_inputs: Vec<PathBuf> = inputs
+                    .into_iter()
+                    .filter(|p| p.as_os_str() != "-")
+                    .collect();
+                let sum = pack_paths_and_memory(&fs_inputs, &[mem], &out_path, registry, &opts)?;
+                if cli.json {
+                    write_json_bounded(&serde_json::to_value(&sum)?, cli.max_bytes)?;
+                } else {
+                    let msg = format!(
+                        "packed {} entries (dedup: {}) into {} | {} -> {} ({:.2}x) | {} blocks, {} dicts\n",
+                        sum.entries,
+                        sum.dedup_entries,
+                        sum.output_path,
+                        fmt_bytes(sum.raw_bytes),
+                        fmt_bytes(sum.archive_bytes),
+                        sum.ratio,
+                        sum.blocks,
+                        sum.dicts
+                    );
+                    write_text_bounded(&msg, cli.max_bytes)?;
                 }
             } else {
                 // U1: Default single-input `tfs pack <input>` to `<input>.tfs`
@@ -818,115 +1009,190 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
 
         Commands::Unpack {
-            archive,
+            target,
             glob_args,
             output,
             no_verify,
             force,
         } => {
-            let arc = Archive::open(&archive, registry)?;
-            let sum = unpack_archive_with_options(&arc, &output, &glob_args.globs, !no_verify, force)?;
-            if cli.json {
-                write_json_bounded(&serde_json::to_value(&sum)?, cli.max_bytes)?;
+            let (arc_path, member) = parse_target(&target);
+            if let Some(ref m) = member {
+                if !glob_args.globs.is_empty() {
+                    bail!("cannot specify both an explicit archive member and --glob (-g)");
+                }
+                let arc = Archive::open(&arc_path, registry)?;
+                let (idx, entry) = arc.resolve_single_entry(Some(m))?;
+                let member_basename = Path::new(&entry.path)
+                    .file_name()
+                    .ok_or_else(|| anyhow::anyhow!("invalid member path: '{}'", entry.path))?;
+                let dest_file = match output {
+                    None => PathBuf::from(member_basename),
+                    Some(out_path) => {
+                        let raw_s = out_path.to_string_lossy();
+                        let trailing_sep = raw_s.ends_with('/')
+                            || raw_s.ends_with(std::path::MAIN_SEPARATOR);
+                        let is_real_dir = std::fs::symlink_metadata(&out_path)
+                            .map(|md| md.is_dir())
+                            .unwrap_or(false);
+                        if trailing_sep || is_real_dir {
+                            out_path.join(member_basename)
+                        } else {
+                            out_path
+                        }
+                    }
+                };
+                let sum = unpack_entry_to_file(&arc, idx, &dest_file, !no_verify, force)?;
+                if cli.json {
+                    write_json_bounded(&serde_json::to_value(&sum)?, cli.max_bytes)?;
+                } else {
+                    let msg = format!(
+                        "unpacked 1 file ({}) to {}\n",
+                        fmt_bytes(sum.bytes_extracted),
+                        sum.dest_dir
+                    );
+                    write_text_bounded(&msg, cli.max_bytes)?;
+                }
             } else {
-                let msg = format!(
-                    "unpacked {} files ({}) to {}\n",
-                    sum.files_extracted,
-                    fmt_bytes(sum.bytes_extracted),
-                    sum.dest_dir
-                );
-                write_text_bounded(&msg, cli.max_bytes)?;
+                let dest_dir = output.unwrap_or_else(|| PathBuf::from("."));
+                let arc = Archive::open(&arc_path, registry)?;
+                let sum =
+                    unpack_archive_with_options(&arc, &dest_dir, &glob_args.globs, !no_verify, force)?;
+                if cli.json {
+                    write_json_bounded(&serde_json::to_value(&sum)?, cli.max_bytes)?;
+                } else {
+                    let msg = format!(
+                        "unpacked {} files ({}) to {}\n",
+                        sum.files_extracted,
+                        fmt_bytes(sum.bytes_extracted),
+                        sum.dest_dir
+                    );
+                    write_text_bounded(&msg, cli.max_bytes)?;
+                }
             }
         }
 
-        Commands::Verify { archive } => {
-            let arc = Archive::open(&archive, registry)?;
-            let rep = arc.verify()?;
-            if cli.json {
-                write_json_bounded(&serde_json::to_value(&rep)?, cli.max_bytes)?;
-            } else {
-                let msg = format!(
-                    "OK: verified {} entries, {} blocks, {} dicts in {}\n",
-                    rep.entries_checked,
-                    rep.blocks_checked,
-                    rep.dicts_checked,
-                    archive.display()
-                );
-                write_text_bounded(&msg, cli.max_bytes)?;
-            }
-        }
-
-        Commands::Info { archive } => {
-            let arc = Archive::open(&archive, registry)?;
-            let info = archive_info(&arc);
-            if cli.json {
-                write_json_bounded(&serde_json::to_value(&info)?, cli.max_bytes)?;
-            } else {
-                let mut buf = String::new();
-                let _ = writeln!(buf, "Archive:  {}", info.path);
-                let _ = writeln!(
-                    buf,
-                    "Format:   v{} ({}) | default codec: {}",
-                    info.format_version, info.creator, info.default_codec
-                );
-                let _ = writeln!(
-                    buf,
-                    "Size:     {} -> {} ({:.2}x)",
-                    fmt_bytes(info.raw_bytes),
-                    fmt_bytes(info.archive_bytes),
-                    info.ratio
-                );
-                let _ = writeln!(
-                    buf,
-                    "Layout:   {} entries ({} dedup), {} blocks, {} dicts",
-                    info.entries, info.dedup_entries, info.blocks, info.dicts
-                );
-                if !info.by_kind.is_empty() {
-                    let _ = writeln!(buf, "Kinds:");
-                    let rows: Vec<Vec<String>> = info
-                        .by_kind
-                        .iter()
-                        .map(|(k, ks)| {
-                            vec![
-                                k.clone(),
-                                format!("{} files", ks.files),
-                                fmt_bytes(ks.raw_bytes),
-                            ]
-                        })
-                        .collect();
-                    buf.push_str(&format_aligned_rows(&rows, &[false, true, true], "  "));
+        Commands::Verify { archives } => {
+            if archives.len() == 1 {
+                let archive = &archives[0];
+                let res = Archive::open(archive, Arc::clone(&registry)).and_then(|a| a.verify());
+                match res {
+                    Ok(rep) => {
+                        if cli.json {
+                            let payload = serde_json::json!({
+                                "path": archive.display().to_string(),
+                                "ok": true,
+                                "entries_checked": rep.entries_checked,
+                                "blocks_checked": rep.blocks_checked,
+                                "dicts_checked": rep.dicts_checked,
+                            });
+                            write_json_bounded(&payload, cli.max_bytes)?;
+                        } else {
+                            let msg = format!(
+                                "OK: verified {} entries, {} blocks, {} dicts in {}\n",
+                                rep.entries_checked,
+                                rep.blocks_checked,
+                                rep.dicts_checked,
+                                archive.display()
+                            );
+                            write_text_bounded(&msg, cli.max_bytes)?;
+                        }
+                    }
+                    Err(e) => {
+                        if cli.json {
+                            let payload = serde_json::json!({
+                                "path": archive.display().to_string(),
+                                "ok": false,
+                                "error": e.to_string(),
+                            });
+                            write_json_bounded(&payload, cli.max_bytes)?;
+                            return Ok(ExitCode::FAILURE);
+                        }
+                        return Err(e.into());
+                    }
                 }
-                if !info.by_transform.is_empty() {
-                    let _ = writeln!(buf, "Transforms:");
-                    let rows: Vec<Vec<String>> = info
-                        .by_transform
-                        .iter()
-                        .map(|(t, cnt)| vec![t.clone(), format!("{cnt} chunks")])
-                        .collect();
-                    buf.push_str(&format_aligned_rows(&rows, &[false, true], "  "));
-                }
-                if !info.by_codec.is_empty() {
-                    let _ = writeln!(buf, "Codecs:");
-                    let rows: Vec<Vec<String>> = info
-                        .by_codec
-                        .iter()
-                        .map(|(c, cs)| {
-                            let r = if cs.comp_bytes > 0 {
-                                cs.raw_bytes as f64 / cs.comp_bytes as f64
+            } else {
+                let mut all_ok = true;
+                let mut json_results = Vec::with_capacity(archives.len());
+                let mut out_buf = String::new();
+                for archive in &archives {
+                    let res = Archive::open(archive, Arc::clone(&registry)).and_then(|a| a.verify());
+                    match res {
+                        Ok(rep) => {
+                            if cli.json {
+                                json_results.push(serde_json::json!({
+                                    "path": archive.display().to_string(),
+                                    "ok": true,
+                                    "entries_checked": rep.entries_checked,
+                                    "blocks_checked": rep.blocks_checked,
+                                    "dicts_checked": rep.dicts_checked,
+                                }));
                             } else {
-                                0.0
-                            };
-                            vec![
-                                c.clone(),
-                                format!("{} blocks", cs.blocks),
-                                format!("{} -> {}", fmt_bytes(cs.raw_bytes), fmt_bytes(cs.comp_bytes)),
-                                format!("({r:.2}x)"),
-                            ]
-                        })
-                        .collect();
-                    buf.push_str(&format_aligned_rows(&rows, &[false, true, true, true], "  "));
+                                let _ = writeln!(
+                                    out_buf,
+                                    "OK: verified {} entries, {} blocks, {} dicts in {}",
+                                    rep.entries_checked,
+                                    rep.blocks_checked,
+                                    rep.dicts_checked,
+                                    archive.display()
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            all_ok = false;
+                            if cli.json {
+                                json_results.push(serde_json::json!({
+                                    "path": archive.display().to_string(),
+                                    "ok": false,
+                                    "error": e.to_string(),
+                                }));
+                            } else {
+                                let _ = writeln!(io::stderr(), "FAIL: {}: {e}", archive.display());
+                            }
+                        }
+                    }
                 }
-                write_text_bounded(&buf, cli.max_bytes)?;
+                if cli.json {
+                    let payload = serde_json::json!({
+                        "ok": all_ok,
+                        "archives": json_results,
+                    });
+                    write_json_bounded(&payload, cli.max_bytes)?;
+                } else if !out_buf.is_empty() {
+                    write_text_bounded(&out_buf, cli.max_bytes)?;
+                }
+                if !all_ok {
+                    return Ok(ExitCode::FAILURE);
+                }
+            }
+        }
+
+        Commands::Info { archives } => {
+            if archives.len() == 1 {
+                let arc = Archive::open(&archives[0], registry)?;
+                let info = archive_info(&arc);
+                if cli.json {
+                    write_json_bounded(&serde_json::to_value(&info)?, cli.max_bytes)?;
+                } else {
+                    write_text_bounded(&render_archive_info(&info), cli.max_bytes)?;
+                }
+            } else {
+                let mut infos = Vec::with_capacity(archives.len());
+                for archive in &archives {
+                    let arc = Archive::open(archive, Arc::clone(&registry))?;
+                    infos.push(archive_info(&arc));
+                }
+                if cli.json {
+                    write_json_bounded(&serde_json::json!({"archives": infos}), cli.max_bytes)?;
+                } else {
+                    let mut buf = String::new();
+                    for (i, info) in infos.iter().enumerate() {
+                        if i > 0 {
+                            buf.push('\n');
+                        }
+                        buf.push_str(&render_archive_info(info));
+                    }
+                    write_text_bounded(&buf, cli.max_bytes)?;
+                }
             }
         }
 
@@ -953,7 +1219,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 },
             )?;
             if cli.json {
-                write_json_bounded(&serde_json::to_value(&list)?, cli.max_bytes)?;
+                write_json_bounded(&serde_json::json!({"entries": list}), cli.max_bytes)?;
             } else if long {
                 let rows: Vec<Vec<String>> = list
                     .iter()
@@ -1068,18 +1334,30 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 (0..arc.entries().len()).collect()
             };
             let stats = wc_entries(&arc, &indices, !fast)?;
+            let mut tot_l = 0u64;
+            let mut tot_w = 0u64;
+            let mut tot_b = 0u64;
+            for s in &stats {
+                tot_l += s.lines;
+                tot_b += s.bytes;
+                if let Some(w) = s.words {
+                    tot_w += w;
+                }
+            }
             if cli.json {
-                write_json_bounded(&serde_json::to_value(&stats)?, cli.max_bytes)?;
+                let total = if fast {
+                    serde_json::json!({"lines": tot_l, "bytes": tot_b})
+                } else {
+                    serde_json::json!({"lines": tot_l, "words": tot_w, "bytes": tot_b})
+                };
+                write_json_bounded(
+                    &serde_json::json!({"files": stats, "total": total}),
+                    cli.max_bytes,
+                )?;
             } else {
                 let mut rows: Vec<Vec<String>> = Vec::with_capacity(stats.len() + 1);
-                let mut tot_l = 0u64;
-                let mut tot_w = 0u64;
-                let mut tot_b = 0u64;
                 for s in &stats {
-                    tot_l += s.lines;
-                    tot_b += s.bytes;
                     if let Some(w) = s.words {
-                        tot_w += w;
                         rows.push(vec![
                             s.lines.to_string(),
                             w.to_string(),
@@ -1284,9 +1562,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
             select,
             where_expr,
             limit,
+            count,
             format,
             stats,
         } => {
+            let parsed_select = parse_select_args(&select)?;
             let (arc_path, member) = parse_target(&target);
             let arc = Archive::open(&arc_path, registry)?;
             let (idx, _) = arc.resolve_single_entry(member.as_deref())?;
@@ -1294,7 +1574,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 &arc,
                 idx,
                 &QueryOptions {
-                    select,
+                    select: parsed_select,
                     where_expr,
                     limit,
                 },
@@ -1311,7 +1591,17 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 );
             }
 
-            if cli.json {
+            if count {
+                if cli.json {
+                    let payload = serde_json::json!({
+                        "count": res.rows.len(),
+                        "stats": res.stats,
+                    });
+                    write_json_bounded(&payload, cli.max_bytes)?;
+                } else {
+                    write_text_bounded(&format!("{}\n", res.rows.len()), cli.max_bytes)?;
+                }
+            } else if cli.json {
                 write_json_bounded(&serde_json::to_value(&res)?, cli.max_bytes)?;
             } else {
                 let mut out_buf = Vec::new();
@@ -1338,13 +1628,21 @@ fn run(cli: Cli) -> Result<ExitCode> {
                         }
                     }
                     QueryFormat::Table => {
+                        let safe_cols: Vec<String> = res
+                            .columns
+                            .iter()
+                            .map(|c| sanitize_table_cell(c))
+                            .collect();
                         let str_rows: Vec<Vec<String>> = res
                             .rows
                             .iter()
-                            .map(|r| r.iter().map(json_val_to_display).collect())
+                            .map(|r| {
+                                r.iter()
+                                    .map(|v| sanitize_table_cell(&json_val_to_display(v)))
+                                    .collect()
+                            })
                             .collect();
-                        let mut widths: Vec<usize> = res
-                            .columns
+                        let mut widths: Vec<usize> = safe_cols
                             .iter()
                             .map(|c| c.chars().count())
                             .collect();
@@ -1355,8 +1653,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                                 }
                             }
                         }
-                        let last_col = res.columns.len().saturating_sub(1);
-                        for (i, c) in res.columns.iter().enumerate() {
+                        let last_col = safe_cols.len().saturating_sub(1);
+                        for (i, c) in safe_cols.iter().enumerate() {
                             if i > 0 {
                                 out_buf.extend_from_slice(b" | ");
                             }

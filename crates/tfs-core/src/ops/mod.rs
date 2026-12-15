@@ -420,6 +420,86 @@ pub fn unpack_archive_with_options(
     })
 }
 
+/// Extract a single archive entry directly to a caller-chosen file path (`U8`),
+/// refusing symlinks/directories, enforcing `--force` overwrite protection, and verifying SHA-256.
+pub fn unpack_entry_to_file(
+    arc: &Archive,
+    entry_idx: usize,
+    dest_file: &Path,
+    verify_sha256: bool,
+    force: bool,
+) -> Result<UnpackSummary> {
+    let entry = arc.entries().get(entry_idx).ok_or_else(|| {
+        TfsError::InvalidFormat(format!("invalid entry index {entry_idx} during unpack"))
+    })?;
+    if dest_file.as_os_str().is_empty() {
+        return Err(TfsError::InvalidFormat(
+            "destination file path cannot be empty".to_string(),
+        ));
+    }
+
+    // Check overwrite / symlink / directory safety before decompressing
+    match fs::symlink_metadata(dest_file) {
+        Ok(md) if md.file_type().is_symlink() => {
+            return Err(TfsError::InvalidFormat(format!(
+                "refusing to overwrite symlink during unpack: {}",
+                dest_file.display()
+            )));
+        }
+        Ok(md) if md.is_dir() => {
+            return Err(TfsError::InvalidFormat(format!(
+                "refusing to overwrite directory with file: {}",
+                dest_file.display()
+            )));
+        }
+        Ok(_) if !force => {
+            return Err(TfsError::AlreadyExists(format!(
+                "refusing to overwrite existing file '{}' (pass --force to overwrite)",
+                dest_file.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(TfsError::Io(e)),
+    }
+
+    let data = arc.read_entry_bytes(entry_idx)?;
+
+    if verify_sha256 && entry.roundtrip_mode == RoundtripMode::Strict {
+        let mut hasher = Sha256::new();
+        hasher.update(&data);
+        let got: [u8; 32] = hasher.finalize().into();
+        if got != entry.sha256 {
+            return Err(TfsError::Integrity(format!(
+                "{}: SHA-256 mismatch during unpack",
+                entry.path
+            )));
+        }
+    }
+
+    if let Some(parent) = dest_file.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let mut f = open_unpack_target(dest_file, force)?;
+    f.write_all(&data)?;
+
+    #[cfg(unix)]
+    if entry.unix_mode != 0 {
+        use std::os::unix::fs::PermissionsExt;
+        let safe_mode = entry.unix_mode & 0o0777;
+        let _ = fs::set_permissions(dest_file, fs::Permissions::from_mode(safe_mode));
+    }
+
+    Ok(UnpackSummary {
+        files_extracted: 1,
+        bytes_extracted: data.len() as u64,
+        dest_dir: dest_file.display().to_string(),
+    })
+}
+
 /// Write an entry's raw bytes directly to `writer` (chunk-by-chunk, bounded optionally by `max_bytes`).
 pub fn cat_entry<W: Write>(
     arc: &Archive,

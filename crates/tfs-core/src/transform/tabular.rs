@@ -163,6 +163,18 @@ fn detect_delimiter(data: &[u8]) -> Option<u8> {
             return Some(delim);
         }
     }
+    // RFC-4180 quote-aware fallback for CSVs with multiline quoted fields
+    for delim in *b",\t" {
+        if let Some(rows) = parse_csv_rows_limit(data, delim, 32) {
+            if rows.len() >= 3 && rows[0].fields.len() >= 2 {
+                let c0 = rows[0].fields.len();
+                let matching = rows[1..].iter().filter(|r| r.fields.len() == c0).count();
+                if matching * 10 >= (rows.len() - 1) * 8 {
+                    return Some(delim);
+                }
+            }
+        }
+    }
     None
 }
 
