@@ -1,0 +1,112 @@
+pub mod col_enc;
+pub mod frontcode;
+pub mod jsonl;
+pub mod log_template;
+pub mod tabular;
+
+use crate::container::{RoundtripMode, TransformKind};
+use crate::error::{Result, TfsError};
+use crate::sniff::DetectedKind;
+
+/// User-selectable transform policy on `tfs pack`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransformPolicy {
+    Auto,
+    Raw,
+    Tabular,
+    Jsonl,
+    LogTemplate,
+    FrontCode,
+}
+
+/// Output of running a reversible structural transform on a logical chunk.
+#[derive(Debug, Clone)]
+pub struct EncodedTransform {
+    pub kind: TransformKind,
+    pub meta_cbor: Vec<u8>,
+    pub streams: Vec<(String, Vec<u8>)>,
+}
+
+/// Attempt to apply the requested or auto-selected structural transform to `data`.
+pub fn apply_transform(
+    data: &[u8],
+    detected: DetectedKind,
+    mode: RoundtripMode,
+    policy: TransformPolicy,
+    known_tabular_header: Option<(u8, &[String])>,
+) -> Result<Option<EncodedTransform>> {
+    match policy {
+        TransformPolicy::Raw => Ok(None),
+        TransformPolicy::Tabular => tabular::encode_tabular(data, mode, known_tabular_header),
+        TransformPolicy::Jsonl => jsonl::encode_jsonl(data, mode),
+        TransformPolicy::LogTemplate => log_template::encode_log_template(data),
+        TransformPolicy::FrontCode => frontcode::encode_frontcode(data, true),
+        TransformPolicy::Auto => match detected {
+            DetectedKind::Tabular => tabular::encode_tabular(data, mode, known_tabular_header),
+            DetectedKind::Jsonl => jsonl::encode_jsonl(data, mode),
+            DetectedKind::Log => {
+                if let Some(t) = log_template::encode_log_template(data)? {
+                    return Ok(Some(t));
+                }
+                frontcode::encode_frontcode(data, false)
+            }
+            DetectedKind::Text => {
+                if let Some(t) = frontcode::encode_frontcode(data, false)? {
+                    return Ok(Some(t));
+                }
+                log_template::encode_log_template(data)
+            }
+            _ => Ok(None),
+        },
+    }
+}
+
+/// Reconstruct the raw chunk bytes from any `TransformKind` + CBOR metadata + named streams.
+pub fn decode_transform(
+    kind: TransformKind,
+    meta_cbor: Option<&[u8]>,
+    streams: &[(&str, &[u8])],
+) -> Result<Vec<u8>> {
+    match kind {
+        TransformKind::Raw => streams
+            .first()
+            .map(|(_, b)| b.to_vec())
+            .ok_or_else(|| TfsError::InvalidFormat("raw chunk missing stream".into())),
+        TransformKind::Tabular => {
+            let meta = meta_cbor
+                .ok_or_else(|| TfsError::InvalidFormat("tabular chunk missing meta".into()))?;
+            let mut cols: Vec<&[u8]> = vec![&[]; streams.len()];
+            for &(role, buf) in streams {
+                if let Some(rest) = role.strip_prefix("col:") {
+                    let idx: usize = rest.parse().map_err(|_| {
+                        TfsError::InvalidFormat(format!("bad tabular stream role: {role}"))
+                    })?;
+                    if idx < cols.len() {
+                        cols[idx] = buf;
+                    }
+                }
+            }
+            tabular::decode_tabular(meta, &cols)
+        }
+        TransformKind::Jsonl => {
+            let meta = meta_cbor
+                .ok_or_else(|| TfsError::InvalidFormat("jsonl chunk missing meta".into()))?;
+            jsonl::decode_jsonl(meta, streams)
+        }
+        TransformKind::LogTemplate => {
+            let meta = meta_cbor
+                .ok_or_else(|| TfsError::InvalidFormat("log_template chunk missing meta".into()))?;
+            log_template::decode_log_template(meta, streams)
+        }
+        TransformKind::FrontCode => {
+            let meta = meta_cbor
+                .ok_or_else(|| TfsError::InvalidFormat("frontcode chunk missing meta".into()))?;
+            let line_buf = streams
+                .iter()
+                .find(|(r, _)| *r == "lines")
+                .map(|(_, b)| *b)
+                .ok_or_else(|| TfsError::InvalidFormat("frontcode missing lines stream".into()))?;
+            frontcode::decode_frontcode(meta, line_buf)
+        }
+    }
+}

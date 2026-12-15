@@ -1,0 +1,15 @@
+[package]
+name = "tfs-py"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "tfs"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.23", features = ["abi3-py310", "extension-module"] }
+serde = { version = "1" }
+serde_json = { version = "1" }
+tfs-core = { path = "../tfs-core" }

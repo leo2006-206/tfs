@@ -1,0 +1,502 @@
+[
+  {
+    "name": "synth/nginx_access.log",
+    "kind": "file",
+    "files": 1,
+    "raw_bytes": 11821157,
+    "baselines": {
+      "zstd-3": {
+        "comp_bytes": 1464361,
+        "ratio": 8.073,
+        "pack_mb_s": 398.87,
+        "unpack_mb_s": 789.91
+      },
+      "zstd-19": {
+        "comp_bytes": 953124,
+        "ratio": 12.403,
+        "pack_mb_s": 2.22,
+        "unpack_mb_s": 787.22
+      },
+      "xz-6": {
+        "comp_bytes": 953692,
+        "ratio": 12.395,
+        "pack_mb_s": 3.49,
+        "unpack_mb_s": 232.65
+      }
+    }
+  },
+  {
+    "name": "synth/app_structured.log",
+    "kind": "file",
+    "files": 1,
+    "raw_bytes": 6496005,
+    "baselines": {
+      "zstd-3": {
+        "comp_bytes": 909980,
+        "ratio": 7.139,
+        "pack_mb_s": 355.6,
+        "unpack_mb_s": 603.73
+      },
+      "zstd-19": {
+        "comp_bytes": 618172,
+        "ratio": 10.508,
+        "pack_mb_s": 2.52,
+        "unpack_mb_s": 679.51
+      },
+      "xz-6": {
+        "comp_bytes": 571908,
+        "ratio": 11.358,
+        "pack_mb_s": 3.25,
+        "unpack_mb_s": 201.0
+      }
+    }
+  },
+  {
+    "name": "synth/saas_analytics.csv",
+    "kind": "file",
+    "files": 1,
+    "raw_bytes": 8326752,
+    "baselines": {
+      "zstd-3": {
+        "comp_bytes": 2060466,
+        "ratio": 4.041,
+        "pack_mb_s": 226.41,
+        "unpack_mb_s": 641.21
+      },
+      "zstd-19": {
+        "comp_bytes": 1540342,
+        "ratio": 5.406,
+        "pack_mb_s": 1.95,
+        "unpack_mb_s": 573.14
+      },
+      "xz-6": {
+        "comp_bytes": 1349108,
+        "ratio": 6.172,
+        "pack_mb_s": 2.35,
+        "unpack_mb_s": 122.02
+      }
+    }
+  },
+  {
+    "name": "synth/market_ohlcv.csv",
+    "kind": "file",
+    "files": 1,
+    "raw_bytes": 7058765,
+    "baselines": {
+      "zstd-3": {
+        "comp_bytes": 2617531,
+        "ratio": 2.697,
+        "pack_mb_s": 166.58,
+        "unpack_mb_s": 650.0
+      },
+      "zstd-19": {
+        "comp_bytes": 1902036,
+        "ratio": 3.711,
+        "pack_mb_s": 2.65,
+        "unpack_mb_s": 373.89
+      },
+      "xz-6": {
+        "comp_bytes": 1704032,
+        "ratio": 4.142,
+        "pack_mb_s": 2.38,
+        "unpack_mb_s": 75.95
+      }
+    }
+  },
+  {
+    "name": "synth/torture_edge_cases.csv",
+    "kind": "file",
+    "files": 1,
+    "raw_bytes": 265801,
+    "baselines": {
+      "zstd-3": {
+        "comp_bytes": 65953,
+        "ratio": 4.03,
+        "pack_mb_s": 73.72,
+        "unpack_mb_s": 107.18
+      },
+      "zstd-19": {
+        "comp_bytes": 53084,
+        "ratio": 5.007,
+        "pack_mb_s": 1.92,
+        "unpack_mb_s": 79.37
+      },
+      "xz-6": {
+        "comp_bytes": 47644,
+        "ratio": 5.579,
+        "pack_mb_s": 3.53,
+        "unpack_mb_s": 47.03
+      }
+    }
+  },
+  {
+    "name": "synth/otel_events.jsonl",
+    "kind": "file",
+    "files": 1,
+    "raw_bytes": 4883928,
+    "baselines": {
+      "zstd-3": {
+        "comp_bytes": 827075,
+        "ratio": 5.905,
+        "pack_mb_s": 270.51,
+        "unpack_mb_s": 698.26
+      },
+      "zstd-19": {
+        "comp_bytes": 605162,
+        "ratio": 8.07,
+        "pack_mb_s": 2.97,
+        "unpack_mb_s": 641.9
+      },
+      "xz-6": {
+        "comp_bytes": 610468,
+        "ratio": 8.0,
+        "pack_mb_s": 4.73,
+        "unpack_mb_s": 134.3
+      }
+    }
+  },
+  {
+    "name": "synth/agent_transcripts.jsonl",
+    "kind": "file",
+    "files": 1,
+    "raw_bytes": 2049230,
+    "baselines": {
+      "zstd-3": {
+        "comp_bytes": 61604,
+        "ratio": 33.265,
+        "pack_mb_s": 365.79,
+        "unpack_mb_s": 525.79
+      },
+      "zstd-19": {
+        "comp_bytes": 40991,
+        "ratio": 49.992,
+        "pack_mb_s": 3.88,
+        "unpack_mb_s": 394.76
+      },
+      "xz-6": {
+        "comp_bytes": 44356,
+        "ratio": 46.2,
+        "pack_mb_s": 12.54,
+        "unpack_mb_s": 332.78
+      }
+    }
+  },
+  {
+    "name": "synth/prose_docs.txt",
+    "kind": "file",
+    "files": 1,
+    "raw_bytes": 3000692,
+    "baselines": {
+      "zstd-3": {
+        "comp_bytes": 697687,
+        "ratio": 4.301,
+        "pack_mb_s": 210.29,
+        "unpack_mb_s": 525.21
+      },
+      "zstd-19": {
+        "comp_bytes": 504232,
+        "ratio": 5.951,
+        "pack_mb_s": 1.74,
+        "unpack_mb_s": 396.88
+      },
+      "xz-6": {
+        "comp_bytes": 504276,
+        "ratio": 5.95,
+        "pack_mb_s": 2.03,
+        "unpack_mb_s": 110.78
+      }
+    }
+  },
+  {
+    "name": "synth/random_blob.bin",
+    "kind": "file",
+    "files": 1,
+    "raw_bytes": 1048576,
+    "baselines": {
+      "zstd-3": {
+        "comp_bytes": 1048613,
+        "ratio": 1.0,
+        "pack_mb_s": 185.42,
+        "unpack_mb_s": 277.71
+      },
+      "zstd-19": {
+        "comp_bytes": 1048613,
+        "ratio": 1.0,
+        "pack_mb_s": 8.34,
+        "unpack_mb_s": 333.84
+      },
+      "xz-6": {
+        "comp_bytes": 1048688,
+        "ratio": 1.0,
+        "pack_mb_s": 4.24,
+        "unpack_mb_s": 295.71
+      }
+    }
+  },
+  {
+    "name": "real/csv/ieee_oui.csv",
+    "kind": "file",
+    "files": 1,
+    "raw_bytes": 3018430,
+    "baselines": {
+      "zstd-3": {
+        "comp_bytes": 865727,
+        "ratio": 3.487,
+        "pack_mb_s": 161.3,
+        "unpack_mb_s": 440.81
+      },
+      "zstd-19": {
+        "comp_bytes": 698544,
+        "ratio": 4.321,
+        "pack_mb_s": 2.52,
+        "unpack_mb_s": 450.17
+      },
+      "xz-6": {
+        "comp_bytes": 675856,
+        "ratio": 4.466,
+        "pack_mb_s": 2.96,
+        "unpack_mb_s": 56.62
+      }
+    }
+  },
+  {
+    "name": "real/csv/matplotlib_stocks.csv",
+    "kind": "file",
+    "files": 1,
+    "raw_bytes": 67924,
+    "baselines": {
+      "zstd-3": {
+        "comp_bytes": 25828,
+        "ratio": 2.63,
+        "pack_mb_s": 20.54,
+        "unpack_mb_s": 28.7
+      },
+      "zstd-19": {
+        "comp_bytes": 24292,
+        "ratio": 2.796,
+        "pack_mb_s": 2.75,
+        "unpack_mb_s": 24.98
+      },
+      "xz-6": {
+        "comp_bytes": 24084,
+        "ratio": 2.82,
+        "pack_mb_s": 3.59,
+        "unpack_mb_s": 15.62
+      }
+    }
+  },
+  {
+    "name": "real/logs/dpkg.log",
+    "kind": "file",
+    "files": 1,
+    "raw_bytes": 293183,
+    "baselines": {
+      "zstd-3": {
+        "comp_bytes": 23436,
+        "ratio": 12.51,
+        "pack_mb_s": 92.88,
+        "unpack_mb_s": 139.72
+      },
+      "zstd-19": {
+        "comp_bytes": 17061,
+        "ratio": 17.184,
+        "pack_mb_s": 1.83,
+        "unpack_mb_s": 88.26
+      },
+      "xz-6": {
+        "comp_bytes": 18132,
+        "ratio": 16.169,
+        "pack_mb_s": 6.38,
+        "unpack_mb_s": 77.75
+      }
+    }
+  },
+  {
+    "name": "real/logs/Xorg.0.log",
+    "kind": "file",
+    "files": 1,
+    "raw_bytes": 60849,
+    "baselines": {
+      "zstd-3": {
+        "comp_bytes": 10905,
+        "ratio": 5.58,
+        "pack_mb_s": 21.89,
+        "unpack_mb_s": 28.08
+      },
+      "zstd-19": {
+        "comp_bytes": 9506,
+        "ratio": 6.401,
+        "pack_mb_s": 2.84,
+        "unpack_mb_s": 25.51
+      },
+      "xz-6": {
+        "comp_bytes": 8944,
+        "ratio": 6.803,
+        "pack_mb_s": 4.18,
+        "unpack_mb_s": 28.81
+      }
+    }
+  },
+  {
+    "name": "real/json/vscode_telemetry_core.json",
+    "kind": "file",
+    "files": 1,
+    "raw_bytes": 1086339,
+    "baselines": {
+      "zstd-3": {
+        "comp_bytes": 110765,
+        "ratio": 9.808,
+        "pack_mb_s": 189.97,
+        "unpack_mb_s": 308.7
+      },
+      "zstd-19": {
+        "comp_bytes": 87913,
+        "ratio": 12.357,
+        "pack_mb_s": 3.87,
+        "unpack_mb_s": 281.89
+      },
+      "xz-6": {
+        "comp_bytes": 89508,
+        "ratio": 12.137,
+        "pack_mb_s": 8.56,
+        "unpack_mb_s": 174.57
+      }
+    }
+  },
+  {
+    "name": "real/json/iso_639-3.json",
+    "kind": "file",
+    "files": 1,
+    "raw_bytes": 874782,
+    "baselines": {
+      "zstd-3": {
+        "comp_bytes": 97010,
+        "ratio": 9.017,
+        "pack_mb_s": 157.62,
+        "unpack_mb_s": 245.92
+      },
+      "zstd-19": {
+        "comp_bytes": 71421,
+        "ratio": 12.248,
+        "pack_mb_s": 3.44,
+        "unpack_mb_s": 290.23
+      },
+      "xz-6": {
+        "comp_bytes": 69172,
+        "ratio": 12.646,
+        "pack_mb_s": 8.83,
+        "unpack_mb_s": 177.06
+      }
+    }
+  },
+  {
+    "name": "real/text/american_english_wordlist.txt",
+    "kind": "file",
+    "files": 1,
+    "raw_bytes": 985084,
+    "baselines": {
+      "zstd-3": {
+        "comp_bytes": 301791,
+        "ratio": 3.264,
+        "pack_mb_s": 91.49,
+        "unpack_mb_s": 189.46
+      },
+      "zstd-19": {
+        "comp_bytes": 223256,
+        "ratio": 4.412,
+        "pack_mb_s": 6.33,
+        "unpack_mb_s": 219.0
+      },
+      "xz-6": {
+        "comp_bytes": 205300,
+        "ratio": 4.798,
+        "pack_mb_s": 5.48,
+        "unpack_mb_s": 80.89
+      }
+    }
+  },
+  {
+    "name": "synth/project_tree/",
+    "kind": "dir",
+    "files": 2500,
+    "raw_bytes": 672383,
+    "baselines": {
+      "per-file-zstd-3": {
+        "comp_bytes": 363007,
+        "ratio": 1.852,
+        "pack_mb_s": 0.19
+      },
+      "tar+zstd-3": {
+        "comp_bytes": 114356,
+        "ratio": 5.88,
+        "pack_mb_s": 82.9
+      },
+      "tar+zstd-19": {
+        "comp_bytes": 78467,
+        "ratio": 8.569,
+        "pack_mb_s": 2.6
+      },
+      "tar+xz-6": {
+        "comp_bytes": 72544,
+        "ratio": 9.269,
+        "pack_mb_s": 2.09
+      }
+    }
+  },
+  {
+    "name": "real/tree_vscode_ext/",
+    "kind": "dir",
+    "files": 441,
+    "raw_bytes": 8482226,
+    "baselines": {
+      "per-file-zstd-3": {
+        "comp_bytes": 1330503,
+        "ratio": 6.375,
+        "pack_mb_s": 12.81
+      },
+      "tar+zstd-3": {
+        "comp_bytes": 1101599,
+        "ratio": 7.7,
+        "pack_mb_s": 367.29
+      },
+      "tar+zstd-19": {
+        "comp_bytes": 793250,
+        "ratio": 10.693,
+        "pack_mb_s": 5.15
+      },
+      "tar+xz-6": {
+        "comp_bytes": 779556,
+        "ratio": 10.881,
+        "pack_mb_s": 7.07
+      }
+    }
+  },
+  {
+    "name": "real/tree_cargo_manifests/",
+    "kind": "dir",
+    "files": 254,
+    "raw_bytes": 1116612,
+    "baselines": {
+      "per-file-zstd-3": {
+        "comp_bytes": 455934,
+        "ratio": 2.449,
+        "pack_mb_s": 3.09
+      },
+      "tar+zstd-3": {
+        "comp_bytes": 91649,
+        "ratio": 12.184,
+        "pack_mb_s": 191.34
+      },
+      "tar+zstd-19": {
+        "comp_bytes": 76817,
+        "ratio": 14.536,
+        "pack_mb_s": 10.12
+      },
+      "tar+xz-6": {
+        "comp_bytes": 74328,
+        "ratio": 15.023,
+        "pack_mb_s": 8.73
+      }
+    }
+  }
+]

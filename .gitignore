@@ -1,0 +1,11 @@
+/target/
+/crates/tfs-py/target/
+/python/*.so
+/bench/datasets/
+/bench/results/*.tfs
+/bench/results/tmp/
+__pycache__/
+*.pyc
+.venv/
+*.tfs
+.DS_Store

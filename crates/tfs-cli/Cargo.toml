@@ -1,0 +1,15 @@
+[package]
+name = "tfs-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tfs"
+path = "src/main.rs"
+
+[dependencies]
+tfs-core = { path = "../tfs-core" }
+clap.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,1045 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+
+use globset::{Glob, GlobSet, GlobSetBuilder};
+use memchr::memmem;
+use rayon::prelude::*;
+use regex::RegexBuilder;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use crate::container::{sha256_hex, Archive, ChunkDesc, EntryDesc, RoundtripMode, TransformKind};
+use crate::error::{Result, TfsError};
+use crate::sniff::DetectedKind;
+use crate::transform::col_enc::{column_may_contain_bytes, decode_column, read_varint, DecodedColumn};
+use crate::transform::log_template::LogTemplateMeta;
+use crate::transform::tabular::parse_tabular_meta;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ArchiveInfo {
+    pub path: String,
+    pub format_version: u16,
+    pub creator: String,
+    pub created_unix_s: u64,
+    pub default_codec: String,
+    pub entries: usize,
+    pub dedup_entries: usize,
+    pub blocks: usize,
+    pub dicts: usize,
+    pub raw_bytes: u64,
+    pub archive_bytes: u64,
+    pub ratio: f64,
+    pub by_kind: BTreeMap<String, KindSummary>,
+    pub by_codec: BTreeMap<String, CodecSummary>,
+    pub by_transform: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct KindSummary {
+    pub files: usize,
+    pub raw_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CodecSummary {
+    pub blocks: usize,
+    pub raw_bytes: u64,
+    pub comp_bytes: u64,
+}
+
+pub fn archive_info(arc: &Archive) -> ArchiveInfo {
+    let cat = arc.catalog();
+    let mut raw_bytes = 0u64;
+    let mut dedup_entries = 0usize;
+    let mut by_kind: BTreeMap<String, KindSummary> = BTreeMap::new();
+    let mut by_transform: BTreeMap<String, usize> = BTreeMap::new();
+
+    for e in &cat.entries {
+        raw_bytes += e.raw_size;
+        if e.dedup_of.is_some() {
+            dedup_entries += 1;
+        }
+        let ks = by_kind.entry(e.kind.as_str().to_string()).or_default();
+        ks.files += 1;
+        ks.raw_bytes += e.raw_size;
+        for c in &e.chunks {
+            *by_transform.entry(c.transform.as_str().to_string()).or_insert(0) += 1;
+        }
+    }
+
+    let mut by_codec: BTreeMap<String, CodecSummary> = BTreeMap::new();
+    for b in &cat.blocks {
+        let cs = by_codec.entry(b.codec_id.clone()).or_default();
+        cs.blocks += 1;
+        cs.raw_bytes += b.raw_len;
+        cs.comp_bytes += b.comp_len;
+    }
+
+    let archive_bytes = arc.archive_size();
+    let ratio = if archive_bytes > 0 {
+        raw_bytes as f64 / archive_bytes as f64
+    } else {
+        0.0
+    };
+
+    ArchiveInfo {
+        path: arc.path().display().to_string(),
+        format_version: cat.format_version,
+        creator: cat.creator.clone(),
+        created_unix_s: cat.created_unix_s,
+        default_codec: cat.default_codec.clone(),
+        entries: cat.entries.len(),
+        dedup_entries,
+        blocks: cat.blocks.len(),
+        dicts: cat.dicts.len(),
+        raw_bytes,
+        archive_bytes,
+        ratio,
+        by_kind,
+        by_codec,
+        by_transform,
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FindFilter {
+    pub globs: Vec<String>,
+    pub kind: Option<DetectedKind>,
+    pub min_size: Option<u64>,
+    pub max_size: Option<u64>,
+}
+
+fn build_globset(patterns: &[String]) -> Result<Option<GlobSet>> {
+    if patterns.is_empty() {
+        return Ok(None);
+    }
+    let mut builder = GlobSetBuilder::new();
+    for pat in patterns {
+        let g = Glob::new(pat)
+            .map_err(|e| TfsError::Query(format!("invalid glob '{pat}': {e}")))?;
+        builder.add(g);
+    }
+    builder
+        .build()
+        .map(Some)
+        .map_err(|e| TfsError::Query(format!("globset build failed: {e}")))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EntrySummary {
+    pub index: usize,
+    pub path: String,
+    pub raw_size: u64,
+    pub line_count: Option<u64>,
+    pub kind: DetectedKind,
+    pub roundtrip_mode: RoundtripMode,
+    pub dedup: bool,
+    pub sha256: String,
+}
+
+impl EntrySummary {
+    pub fn from_entry(index: usize, e: &EntryDesc) -> Self {
+        Self {
+            index,
+            path: e.path.clone(),
+            raw_size: e.raw_size,
+            line_count: e.line_count,
+            kind: e.kind,
+            roundtrip_mode: e.roundtrip_mode,
+            dedup: e.dedup_of.is_some(),
+            sha256: sha256_hex(&e.sha256),
+        }
+    }
+}
+
+pub fn find_entries(arc: &Archive, filter: &FindFilter) -> Result<Vec<EntrySummary>> {
+    let gs = build_globset(&filter.globs)?;
+    let mut out = Vec::new();
+    for (idx, e) in arc.entries().iter().enumerate() {
+        if let Some(ref set) = gs {
+            let fname = e.path.rsplit('/').next().unwrap_or(&e.path);
+            if !set.is_match(&e.path) && !set.is_match(fname) {
+                continue;
+            }
+        }
+        if let Some(k) = filter.kind {
+            if e.kind != k {
+                continue;
+            }
+        }
+        if let Some(min_sz) = filter.min_size {
+            if e.raw_size < min_sz {
+                continue;
+            }
+        }
+        if let Some(max_sz) = filter.max_size {
+            if e.raw_size > max_sz {
+                continue;
+            }
+        }
+        out.push(EntrySummary::from_entry(idx, e));
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UnpackSummary {
+    pub files_extracted: usize,
+    pub bytes_extracted: u64,
+    pub dest_dir: String,
+}
+
+fn sanitize_dest_path(dest: &Path, member_path: &str) -> Result<PathBuf> {
+    let mut out = dest.to_path_buf();
+    for comp in Path::new(member_path).components() {
+        match comp {
+            Component::Normal(p) => out.push(p),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(TfsError::InvalidFormat(format!(
+                    "unsafe archive path rejected: {member_path}"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Extract all or glob-filtered entries from `arc` into `dest_dir`, verifying SHA-256 in strict mode.
+pub fn unpack_archive(
+    arc: &Archive,
+    dest_dir: &Path,
+    globs: &[String],
+    verify_sha256: bool,
+) -> Result<UnpackSummary> {
+    let matches = find_entries(
+        arc,
+        &FindFilter {
+            globs: globs.to_vec(),
+            ..Default::default()
+        },
+    )?;
+
+    fs::create_dir_all(dest_dir)?;
+    let mut files_extracted = 0usize;
+    let mut bytes_extracted = 0u64;
+
+    for m in matches {
+        let entry = &arc.entries()[m.index];
+        let data = arc.read_entry_bytes(m.index)?;
+
+        if verify_sha256 && entry.roundtrip_mode == RoundtripMode::Strict {
+            let mut hasher = Sha256::new();
+            hasher.update(&data);
+            let got: [u8; 32] = hasher.finalize().into();
+            if got != entry.sha256 {
+                return Err(TfsError::Integrity(format!(
+                    "{}: SHA-256 mismatch during unpack",
+                    entry.path
+                )));
+            }
+        }
+
+        let target = sanitize_dest_path(dest_dir, &entry.path)?;
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut f = File::create(&target)?;
+        f.write_all(&data)?;
+
+        #[cfg(unix)]
+        if entry.unix_mode != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&target, fs::Permissions::from_mode(entry.unix_mode));
+        }
+
+        files_extracted += 1;
+        bytes_extracted += data.len() as u64;
+    }
+
+    Ok(UnpackSummary {
+        files_extracted,
+        bytes_extracted,
+        dest_dir: dest_dir.display().to_string(),
+    })
+}
+
+/// Write an entry's raw bytes directly to `writer` (chunk-by-chunk, bounded optionally by `max_bytes`).
+pub fn cat_entry<W: Write>(
+    arc: &Archive,
+    entry_idx: usize,
+    mut writer: W,
+    max_bytes: Option<usize>,
+) -> Result<u64> {
+    let chunks = arc.entry_chunks(entry_idx)?;
+    let mut written = 0u64;
+    for chunk in chunks {
+        let data = arc.read_chunk_bytes(chunk)?;
+        if let Some(cap) = max_bytes {
+            let rem = cap.saturating_sub(written as usize);
+            if rem == 0 {
+                break;
+            }
+            let take = data.len().min(rem);
+            writer.write_all(&data[..take])?;
+            written += take as u64;
+            if take < data.len() {
+                break;
+            }
+        } else {
+            writer.write_all(&data)?;
+            written += data.len() as u64;
+        }
+    }
+    Ok(written)
+}
+
+/// Extract 1-based inclusive line range `[start_line..=end_line]` from an entry,
+/// skipping any chunks that do not intersect the requested range!
+pub fn slice_lines(
+    arc: &Archive,
+    entry_idx: usize,
+    start_1based: u64,
+    end_1based: Option<u64>,
+) -> Result<Vec<(u64, String)>> {
+    let start0 = start_1based.saturating_sub(1);
+    let end0_excl = end_1based.unwrap_or(u64::MAX);
+    if start0 >= end0_excl {
+        return Ok(Vec::new());
+    }
+
+    let chunks = arc.entry_chunks(entry_idx)?;
+    let mut out = Vec::new();
+
+    for chunk in chunks {
+        let c_start = chunk.line_start;
+        let c_end = chunk.line_start + chunk.line_count;
+        if c_end <= start0 {
+            continue;
+        }
+        if c_start >= end0_excl {
+            break;
+        }
+
+        let bytes = arc.read_chunk_bytes(chunk)?;
+        let mut cur_line = c_start;
+        let mut pos = 0usize;
+        while pos < bytes.len() && cur_line < end0_excl {
+            let line_end = match memchr::memchr(b'\n', &bytes[pos..]) {
+                Some(rel) => pos + rel,
+                None => bytes.len(),
+            };
+            if cur_line >= start0 {
+                let mut slice = &bytes[pos..line_end];
+                if slice.ends_with(b"\r") {
+                    slice = &slice[..slice.len() - 1];
+                }
+                out.push((cur_line + 1, String::from_utf8_lossy(slice).into_owned()));
+            }
+            cur_line += 1;
+            pos = if line_end < bytes.len() {
+                line_end + 1
+            } else {
+                bytes.len()
+            };
+        }
+    }
+
+    Ok(out)
+}
+
+pub fn head_lines(arc: &Archive, entry_idx: usize, n: u64) -> Result<Vec<(u64, String)>> {
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    slice_lines(arc, entry_idx, 1, Some(n))
+}
+
+pub fn tail_lines(arc: &Archive, entry_idx: usize, n: u64) -> Result<Vec<(u64, String)>> {
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let entry = &arc.entries()[entry_idx];
+    let total = match entry.line_count {
+        Some(lc) => lc,
+        None => {
+            // Fallback for binary or legacy entries without cached line_count
+            let bytes = arc.read_entry_bytes(entry_idx)?;
+            crate::container::count_logical_lines(&bytes)
+        }
+    };
+    let start = total.saturating_sub(n) + 1;
+    slice_lines(arc, entry_idx, start, Some(total))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WcStat {
+    pub path: String,
+    pub lines: u64,
+    pub words: Option<u64>,
+    pub bytes: u64,
+}
+
+/// Compute line, byte, and (optionally) word counts. When `count_words == false`,
+/// text entries resolve in O(1) directly from the catalog without decompressing blocks!
+pub fn wc_entries(arc: &Archive, indices: &[usize], count_words: bool) -> Result<Vec<WcStat>> {
+    let stats: Vec<Result<WcStat>> = indices
+        .par_iter()
+        .map(|&idx| {
+            let entry = &arc.entries()[idx];
+            if !count_words {
+                let lines = match entry.line_count {
+                    Some(lc) => lc,
+                    None => {
+                        let b = arc.read_entry_bytes(idx)?;
+                        crate::container::count_logical_lines(&b)
+                    }
+                };
+                return Ok(WcStat {
+                    path: entry.path.clone(),
+                    lines,
+                    words: None,
+                    bytes: entry.raw_size,
+                });
+            }
+
+            let chunks = arc.entry_chunks(idx)?;
+            let mut words = 0u64;
+            let mut lines = 0u64;
+            let mut in_word = false;
+            for chunk in chunks {
+                let b = arc.read_chunk_bytes(chunk)?;
+                lines += chunk.line_count;
+                for &ch in &b {
+                    let ws = ch.is_ascii_whitespace();
+                    if !ws && !in_word {
+                        words += 1;
+                    }
+                    in_word = !ws;
+                }
+            }
+            if let Some(lc) = entry.line_count {
+                lines = lc;
+            }
+            Ok(WcStat {
+                path: entry.path.clone(),
+                lines,
+                words: Some(words),
+                bytes: entry.raw_size,
+            })
+        })
+        .collect();
+    stats.into_iter().collect()
+}
+
+#[derive(Debug, Clone)]
+pub struct GrepOptions {
+    pub pattern: String,
+    pub fixed_string: bool,
+    pub ignore_case: bool,
+    pub context: usize,
+    pub files_with_matches: bool,
+    pub max_matches: Option<usize>,
+    pub globs: Vec<String>,
+    pub member: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GrepMatch {
+    pub path: String,
+    pub line_number: u64,
+    pub text: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<(u64, String)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<(u64, String)>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GrepReport {
+    pub matches: Vec<GrepMatch>,
+    pub matched_files: Vec<String>,
+    pub truncated: bool,
+}
+
+enum Matcher {
+    Regex(regex::Regex),
+    FixedExact {
+        needle: Vec<u8>,
+        finder: memmem::Finder<'static>,
+    },
+    FixedLower(String),
+}
+
+impl Matcher {
+    fn build(pattern: &str, fixed: bool, ignore_case: bool) -> Result<Self> {
+        if fixed {
+            if ignore_case {
+                Ok(Self::FixedLower(pattern.to_ascii_lowercase()))
+            } else {
+                let needle = pattern.as_bytes().to_vec();
+                let finder = memmem::Finder::new(&needle).into_owned();
+                Ok(Self::FixedExact { needle, finder })
+            }
+        } else {
+            let re = RegexBuilder::new(pattern)
+                .case_insensitive(ignore_case)
+                .build()
+                .map_err(|e| TfsError::Query(format!("invalid regex '{pattern}': {e}")))?;
+            Ok(Self::Regex(re))
+        }
+    }
+
+    fn is_match_bytes(&self, line: &[u8]) -> bool {
+        match self {
+            Self::FixedExact { finder, .. } => finder.find(line).is_some(),
+            Self::FixedLower(lower_pat) => {
+                let s = String::from_utf8_lossy(line).to_ascii_lowercase();
+                s.contains(lower_pat)
+            }
+            Self::Regex(re) => {
+                let s = String::from_utf8_lossy(line);
+                re.is_match(&s)
+            }
+        }
+    }
+}
+
+/// Sound dictionary/type pre-filter for case-sensitive literal `grep -F` on transformed chunks.
+/// Returns `Ok(false)` ONLY when it is mathematically impossible for `needle` to appear anywhere
+/// in the reconstructed chunk, allowing us to skip row/line reconstruction completely.
+fn chunk_may_contain_literal(arc: &Archive, chunk: &ChunkDesc, needle: &[u8]) -> Result<bool> {
+    if needle.is_empty() || memchr::memchr(b'\n', needle).is_some() || memchr::memchr(b'\r', needle).is_some() {
+        return Ok(true);
+    }
+
+    match chunk.transform {
+        TransformKind::Tabular => {
+            let Some(meta_bytes) = chunk.transform_meta.as_deref() else {
+                return Ok(true);
+            };
+            let meta = parse_tabular_meta(meta_bytes)?;
+            // If needle contains the delimiter, a match could span across two cells -> be conservative
+            if memchr::memchr(meta.delimiter, needle).is_some() {
+                return Ok(true);
+            }
+            if memmem::find(&meta.preamble, needle).is_some() {
+                return Ok(true);
+            }
+            for (_, raw_row) in &meta.ragged_rows {
+                if memmem::find(raw_row, needle).is_some() {
+                    return Ok(true);
+                }
+            }
+            for sref in &chunk.streams {
+                let sbytes = arc.read_stream_bytes(sref)?;
+                if column_may_contain_bytes(&sbytes, needle)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        TransformKind::LogTemplate => {
+            // Only apply when needle contains no tokenizer delimiter or '/' (cannot span static+var boundary)
+            if needle.iter().any(|&b| {
+                matches!(
+                    b,
+                    b' ' | b'\t' | b'=' | b'[' | b']' | b'(' | b')' | b'"' | b'\'' | b',' | b';' | b'/'
+                )
+            }) {
+                return Ok(true);
+            }
+            let Some(meta_bytes) = chunk.transform_meta.as_deref() else {
+                return Ok(true);
+            };
+            let meta: LogTemplateMeta = ciborium::from_reader(meta_bytes)
+                .map_err(|e| TfsError::InvalidFormat(format!("log_template meta decode: {e}")))?;
+            // 1. Check static logtype spans in RAM (zero block decompression!)
+            for tpl in &meta.templates {
+                for span in &tpl.spans {
+                    if memmem::find(span, needle).is_some() {
+                        return Ok(true);
+                    }
+                }
+            }
+            // 2. Check variable streams via dictionary/type pruning
+            for sref in &chunk.streams {
+                if sref.role.starts_with("var:") {
+                    let sbytes = arc.read_stream_bytes(sref)?;
+                    if column_may_contain_bytes(&sbytes, needle)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        }
+        _ => Ok(true),
+    }
+}
+
+/// CLP-style row-level template pruning for `LogTemplate` chunks on case-sensitive literal `grep -F`.
+/// When `needle` cannot appear in any variable stream, only decodes the variable columns used by
+/// matching templates and materializes ONLY matching lines (skipping ~95%+ of non-matching lines!).
+/// Returns `Ok(Some(matches))` when handled directly, or `Ok(None)` to fall back to full chunk scan.
+fn try_grep_log_template_direct(
+    arc: &Archive,
+    chunk: &ChunkDesc,
+    entry_path: &str,
+    needle: &[u8],
+    finder: &memmem::Finder<'_>,
+    cap: usize,
+    files_with_matches: bool,
+) -> Result<Option<Vec<GrepMatch>>> {
+    if chunk.transform != TransformKind::LogTemplate {
+        return Ok(None);
+    }
+    if needle.is_empty()
+        || needle.iter().any(|&b| {
+            matches!(
+                b,
+                b'\n' | b'\r' | b' ' | b'\t' | b'=' | b'[' | b']' | b'(' | b')' | b'"' | b'\'' | b',' | b';' | b'/'
+            )
+        })
+    {
+        return Ok(None);
+    }
+    let Some(meta_bytes) = chunk.transform_meta.as_deref() else {
+        return Ok(None);
+    };
+    let meta: LogTemplateMeta = ciborium::from_reader(meta_bytes)
+        .map_err(|e| TfsError::InvalidFormat(format!("log_template meta decode: {e}")))?;
+
+    // 1. Check static spans in RAM (zero block reads!)
+    let static_hit: Vec<bool> = meta
+        .templates
+        .iter()
+        .map(|tpl| tpl.spans.iter().any(|sp| finder.find(sp).is_some()))
+        .collect();
+
+    // 2. Check whether ANY variable stream could contain `needle`
+    let mut var_stream_refs: HashMap<usize, &crate::container::StreamRef> = HashMap::new();
+    for sref in &chunk.streams {
+        if let Some(rest) = sref.role.strip_prefix("var:") {
+            if let Ok(sid) = rest.parse::<usize>() {
+                let sbytes = arc.read_stream_bytes(sref)?;
+                if column_may_contain_bytes(&sbytes, needle)? {
+                    // A variable column could match -> fall back to full buffer scan for simplicity & soundness
+                    return Ok(None);
+                }
+                var_stream_refs.insert(sid, sref);
+            }
+        }
+    }
+
+    // No variable stream can contain `needle`!
+    if !static_hit.iter().any(|&h| h) {
+        return Ok(Some(Vec::new()));
+    }
+
+    // Decode ONLY `tpl_ids` and ONLY variable streams referenced by matching templates!
+    let tid_ref = chunk
+        .streams
+        .iter()
+        .find(|s| s.role == "tpl_ids")
+        .ok_or_else(|| TfsError::InvalidFormat("log_template missing tpl_ids".into()))?;
+    let tid_bytes = arc.read_stream_bytes(tid_ref)?;
+    let mut pos = 0usize;
+    let n = read_varint(&tid_bytes, &mut pos)? as usize;
+    if pos >= tid_bytes.len() {
+        return Err(TfsError::InvalidFormat("truncated tpl_ids".into()));
+    }
+    let width = tid_bytes[pos];
+    pos += 1;
+    let mut tpl_ids = Vec::with_capacity(n);
+    match width {
+        1 => {
+            if pos + n > tid_bytes.len() {
+                return Err(TfsError::InvalidFormat("truncated u8 tpl_ids".into()));
+            }
+            for &b in &tid_bytes[pos..pos + n] {
+                tpl_ids.push(b as u32);
+            }
+        }
+        2 => {
+            for _ in 0..n {
+                tpl_ids.push(read_varint(&tid_bytes, &mut pos)? as u32);
+            }
+        }
+        w => return Err(TfsError::InvalidFormat(format!("bad tpl_ids width {w}"))),
+    }
+
+    if files_with_matches {
+        if tpl_ids.iter().any(|&tid| static_hit[tid as usize]) {
+            return Ok(Some(vec![GrepMatch {
+                path: entry_path.to_string(),
+                line_number: chunk.line_start + 1,
+                text: String::new(),
+                before: Vec::new(),
+                after: Vec::new(),
+            }]));
+        }
+        return Ok(Some(Vec::new()));
+    }
+
+    let mut needed_sids: BTreeSet<usize> = BTreeSet::new();
+    for (tid, &hit) in static_hit.iter().enumerate() {
+        if hit {
+            for &sid in &meta.templates[tid].slot_streams {
+                needed_sids.insert(sid as usize);
+            }
+        }
+    }
+
+    let mut decoded_vars: HashMap<usize, DecodedColumn> = HashMap::with_capacity(needed_sids.len());
+    for &sid in &needed_sids {
+        if let Some(sref) = var_stream_refs.get(&sid) {
+            let sbytes = arc.read_stream_bytes(sref)?;
+            decoded_vars.insert(sid, decode_column(&sbytes)?);
+        }
+    }
+
+    let mut cursors = vec![0usize; meta.num_var_streams];
+    let mut out = Vec::new();
+    let mut line_buf = Vec::with_capacity(256);
+
+    for (line_idx, &tid) in tpl_ids.iter().enumerate() {
+        let t = tid as usize;
+        let tpl = &meta.templates[t];
+        if static_hit[t] {
+            line_buf.clear();
+            for (slot_i, &sid_u32) in tpl.slot_streams.iter().enumerate() {
+                let sid = sid_u32 as usize;
+                line_buf.extend_from_slice(&tpl.spans[slot_i]);
+                let cur = cursors[sid];
+                if let Some(col) = decoded_vars.get(&sid) {
+                    line_buf.extend_from_slice(col.get(cur));
+                }
+                cursors[sid] = cur + 1;
+            }
+            if let Some(last) = tpl.spans.last() {
+                line_buf.extend_from_slice(last);
+            }
+            out.push(GrepMatch {
+                path: entry_path.to_string(),
+                line_number: chunk.line_start + line_idx as u64 + 1,
+                text: String::from_utf8_lossy(&line_buf).into_owned(),
+                before: Vec::new(),
+                after: Vec::new(),
+            });
+            if out.len() >= cap {
+                break;
+            }
+        } else {
+            // Advance cursors ONLY for streams shared with matching templates
+            for &sid_u32 in &tpl.slot_streams {
+                let sid = sid_u32 as usize;
+                if needed_sids.contains(&sid) {
+                    cursors[sid] += 1;
+                }
+            }
+        }
+    }
+
+    Ok(Some(out))
+}
+
+/// Whole-buffer jump-to-hit scan using a prebuilt SIMD `memmem::Finder`.
+fn grep_bytes_fixed_fast(
+    bytes: &[u8],
+    finder: &memmem::Finder<'_>,
+    base_line_start: u64,
+    entry_path: &str,
+    cap: usize,
+    files_with_matches: bool,
+    out: &mut Vec<GrepMatch>,
+) {
+    let mut scan_from = 0usize;
+    let mut counted_up_to = 0usize;
+    let mut current_line_no = base_line_start + 1;
+
+    while scan_from < bytes.len() && out.len() < cap {
+        let Some(rel) = finder.find(&bytes[scan_from..]) else {
+            break;
+        };
+        let hit_pos = scan_from + rel;
+        let line_start = match memchr::memrchr(b'\n', &bytes[..hit_pos]) {
+            Some(nl) => nl + 1,
+            None => 0,
+        };
+        let line_end = match memchr::memchr(b'\n', &bytes[hit_pos..]) {
+            Some(nl_rel) => hit_pos + nl_rel,
+            None => bytes.len(),
+        };
+        current_line_no +=
+            memchr::memchr_iter(b'\n', &bytes[counted_up_to..line_start]).count() as u64;
+        counted_up_to = line_start;
+
+        let mut line = &bytes[line_start..line_end];
+        if line.ends_with(b"\r") {
+            line = &line[..line.len() - 1];
+        }
+        out.push(GrepMatch {
+            path: entry_path.to_string(),
+            line_number: current_line_no,
+            text: String::from_utf8_lossy(line).into_owned(),
+            before: Vec::new(),
+            after: Vec::new(),
+        });
+        if files_with_matches {
+            return;
+        }
+        scan_from = if line_end < bytes.len() {
+            line_end + 1
+        } else {
+            bytes.len()
+        };
+    }
+}
+
+fn grep_single_chunk(
+    arc: &Archive,
+    chunk: &ChunkDesc,
+    entry_path: &str,
+    matcher: &Matcher,
+    opts: &GrepOptions,
+    cap: usize,
+) -> Result<Vec<GrepMatch>> {
+    if let Matcher::FixedExact {
+        ref needle,
+        ref finder,
+    } = matcher
+    {
+        // Fast path 1: CLP-style row-level template pruning on LogTemplate chunks (when context == 0)
+        if opts.context == 0 {
+            if let Some(direct) = try_grep_log_template_direct(
+                arc,
+                chunk,
+                entry_path,
+                needle,
+                finder,
+                cap,
+                opts.files_with_matches,
+            )? {
+                return Ok(direct);
+            }
+        }
+        // Fast path 2: Sound dictionary/type/alphabet chunk skip
+        if !chunk_may_contain_literal(arc, chunk, needle)? {
+            return Ok(Vec::new());
+        }
+    }
+
+    let bytes = arc.read_chunk_bytes(chunk)?;
+    let mut chunk_matches = Vec::new();
+
+    // Fast path 3: Whole-buffer jump-to-hit SIMD scan for literal FixedExact (context == 0)
+    if let Matcher::FixedExact {
+        ref needle,
+        ref finder,
+    } = matcher
+    {
+        if opts.context == 0
+            && memchr::memchr(b'\n', needle).is_none()
+            && memchr::memchr(b'\r', needle).is_none()
+        {
+            grep_bytes_fixed_fast(
+                &bytes,
+                finder,
+                chunk.line_start,
+                entry_path,
+                cap,
+                opts.files_with_matches,
+                &mut chunk_matches,
+            );
+            return Ok(chunk_matches);
+        }
+        if finder.find(&bytes).is_none() {
+            return Ok(chunk_matches);
+        }
+    }
+
+    if opts.context == 0 {
+        let mut line_no = chunk.line_start + 1;
+        let mut pos = 0usize;
+        while pos < bytes.len() && chunk_matches.len() < cap {
+            let end = match memchr::memchr(b'\n', &bytes[pos..]) {
+                Some(rel) => pos + rel,
+                None => bytes.len(),
+            };
+            let mut line = &bytes[pos..end];
+            if line.ends_with(b"\r") {
+                line = &line[..line.len() - 1];
+            }
+            if matcher.is_match_bytes(line) {
+                chunk_matches.push(GrepMatch {
+                    path: entry_path.to_string(),
+                    line_number: line_no,
+                    text: String::from_utf8_lossy(line).into_owned(),
+                    before: Vec::new(),
+                    after: Vec::new(),
+                });
+                if opts.files_with_matches {
+                    return Ok(chunk_matches);
+                }
+            }
+            line_no += 1;
+            pos = if end < bytes.len() { end + 1 } else { bytes.len() };
+        }
+    } else {
+        let mut lines: Vec<&[u8]> = Vec::new();
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            let end = match memchr::memchr(b'\n', &bytes[pos..]) {
+                Some(rel) => pos + rel,
+                None => bytes.len(),
+            };
+            let mut line = &bytes[pos..end];
+            if line.ends_with(b"\r") {
+                line = &line[..line.len() - 1];
+            }
+            lines.push(line);
+            pos = if end < bytes.len() { end + 1 } else { bytes.len() };
+        }
+
+        for (i, line) in lines.iter().enumerate() {
+            if chunk_matches.len() >= cap {
+                break;
+            }
+            if matcher.is_match_bytes(line) {
+                let b_start = i.saturating_sub(opts.context);
+                let a_end = (i + 1 + opts.context).min(lines.len());
+                let before = (b_start..i)
+                    .map(|j| {
+                        (
+                            chunk.line_start + j as u64 + 1,
+                            String::from_utf8_lossy(lines[j]).into_owned(),
+                        )
+                    })
+                    .collect();
+                let after = ((i + 1)..a_end)
+                    .map(|j| {
+                        (
+                            chunk.line_start + j as u64 + 1,
+                            String::from_utf8_lossy(lines[j]).into_owned(),
+                        )
+                    })
+                    .collect();
+                chunk_matches.push(GrepMatch {
+                    path: entry_path.to_string(),
+                    line_number: chunk.line_start + i as u64 + 1,
+                    text: String::from_utf8_lossy(line).into_owned(),
+                    before,
+                    after,
+                });
+                if opts.files_with_matches {
+                    return Ok(chunk_matches);
+                }
+            }
+        }
+    }
+
+    Ok(chunk_matches)
+}
+
+/// Parallel grep across matching archive members and multi-chunk files (skips binary entries).
+pub fn grep_archive(arc: &Archive, opts: &GrepOptions) -> Result<GrepReport> {
+    let matcher = Matcher::build(&opts.pattern, opts.fixed_string, opts.ignore_case)?;
+
+    let target_indices: Vec<usize> = if let Some(ref m) = opts.member {
+        let (idx, _) = arc.resolve_single_entry(Some(m))?;
+        vec![idx]
+    } else {
+        find_entries(
+            arc,
+            &FindFilter {
+                globs: opts.globs.clone(),
+                ..Default::default()
+            },
+        )?
+        .into_iter()
+        .filter(|e| e.kind.is_text())
+        .map(|e| e.index)
+        .collect()
+    };
+
+    let cap = opts.max_matches.unwrap_or(usize::MAX);
+
+    let per_file: Vec<Result<(String, Vec<GrepMatch>)>> = if target_indices.len() == 1 {
+        // Parallelize across chunks of a single large file!
+        let idx = target_indices[0];
+        let entry = &arc.entries()[idx];
+        let chunks = arc.entry_chunks(idx)?;
+        let chunk_res: Vec<Result<Vec<GrepMatch>>> = chunks
+            .par_iter()
+            .map(|chunk| grep_single_chunk(arc, chunk, &entry.path, &matcher, opts, cap))
+            .collect();
+        let mut combined = Vec::new();
+        for r in chunk_res {
+            for m in r? {
+                if combined.len() >= cap {
+                    break;
+                }
+                combined.push(m);
+            }
+            if combined.len() >= cap || (opts.files_with_matches && !combined.is_empty()) {
+                break;
+            }
+        }
+        vec![Ok((entry.path.clone(), combined))]
+    } else {
+        target_indices
+            .into_par_iter()
+            .map(|idx| {
+                let entry = &arc.entries()[idx];
+                let chunks = arc.entry_chunks(idx)?;
+                let mut file_matches = Vec::new();
+                for chunk in chunks {
+                    if file_matches.len() >= cap {
+                        break;
+                    }
+                    let rem = cap.saturating_sub(file_matches.len());
+                    let cm = grep_single_chunk(arc, chunk, &entry.path, &matcher, opts, rem)?;
+                    file_matches.extend(cm);
+                    if opts.files_with_matches && !file_matches.is_empty() {
+                        break;
+                    }
+                }
+                Ok((entry.path.clone(), file_matches))
+            })
+            .collect()
+    };
+
+    let mut matches = Vec::new();
+    let mut matched_files = Vec::new();
+    let mut truncated = false;
+    let global_cap = opts.max_matches.unwrap_or(usize::MAX);
+
+    for res in per_file {
+        let (path, fm) = res?;
+        if fm.is_empty() {
+            continue;
+        }
+        matched_files.push(path);
+        if opts.files_with_matches {
+            continue;
+        }
+        for m in fm {
+            if matches.len() >= global_cap {
+                truncated = true;
+                break;
+            }
+            matches.push(m);
+        }
+        if truncated {
+            break;
+        }
+    }
+
+    Ok(GrepReport {
+        matches,
+        matched_files,
+        truncated,
+    })
+}

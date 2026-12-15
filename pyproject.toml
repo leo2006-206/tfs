@@ -1,0 +1,13 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "tfs"
+version = "0.1.0"
+description = "Text Files Saver — format-aware compression and querying for text and structured data"
+requires-python = ">=3.10"
+
+[tool.maturin]
+manifest-path = "crates/tfs-py/Cargo.toml"
+features = ["pyo3/extension-module"]
