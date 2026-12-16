@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
-use crate::codec::CodecRegistry;
+use crate::codec::{max_allowed_jobs, CodecRegistry, CodecResourceLimits};
 use crate::container::format::*;
 use crate::error::{Result, TfsError};
 
@@ -37,6 +37,19 @@ impl BlockCache {
 
     fn get(&self, block_id: u32) -> Option<Arc<Vec<u8>>> {
         self.map.get(&block_id).cloned()
+    }
+
+    fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes;
+        while self.cur_bytes > self.max_bytes {
+            if let Some(oldest) = self.order.pop_front() {
+                if let Some(removed) = self.map.remove(&oldest) {
+                    self.cur_bytes = self.cur_bytes.saturating_sub(removed.len());
+                }
+            } else {
+                break;
+            }
+        }
     }
 
     fn insert(&mut self, block_id: u32, data: Arc<Vec<u8>>) {
@@ -80,10 +93,18 @@ pub struct Archive {
 impl Archive {
     pub fn open(path: impl AsRef<Path>, registry: Arc<CodecRegistry>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let mut f = File::open(&path)?;
+        let mut f = File::open(&path).map_err(|e| {
+            TfsError::Io(std::io::Error::new(
+                e.kind(),
+                format!("{}: {e}", path.display()),
+            ))
+        })?;
         let archive_size = f.metadata()?.len();
         if archive_size < (HEADER_LEN + TRAILER_LEN) as u64 {
-            return Err(TfsError::InvalidFormat("file too small to be a .tfs archive".into()));
+            return Err(TfsError::InvalidFormat(format!(
+                "'{}': file too small to be a .tfs archive ({archive_size} B)",
+                path.display()
+            )));
         }
 
         let mut hbuf = [0u8; HEADER_LEN];
@@ -224,6 +245,19 @@ impl Archive {
         &self.catalog
     }
 
+    pub fn registry(&self) -> &Arc<CodecRegistry> {
+        &self.registry
+    }
+
+    /// Update the maximum in-memory decompressed block cache capacity (evicting oldest blocks if needed)
+    /// and return the previous capacity.
+    pub fn set_block_cache_max_bytes(&self, max_bytes: usize) -> usize {
+        let mut cache = self.block_cache.lock().unwrap();
+        let prev = cache.max_bytes;
+        cache.set_max_bytes(max_bytes);
+        prev
+    }
+
     pub fn entries(&self) -> &[EntryDesc] {
         &self.catalog.entries
     }
@@ -236,16 +270,71 @@ impl Archive {
 
     /// Resolve an optional member path: if `None` and the archive has exactly 1 entry, select it.
     pub fn resolve_single_entry(&self, member: Option<&str>) -> Result<(usize, &EntryDesc)> {
+        let arc_name = self.path.display();
         match member {
-            Some(m) => self
-                .find_entry(m)
-                .ok_or_else(|| TfsError::NotFound(m.to_string())),
+            Some(m) => {
+                if let Some(found) = self.find_entry(m) {
+                    return Ok(found);
+                }
+                let norm = m.trim_start_matches("./");
+                let needle_low = norm.to_ascii_lowercase();
+                let mut suggestions: Vec<&str> = Vec::new();
+                // Prefer exact basename matches first
+                for e in &self.catalog.entries {
+                    let base = e.path.rsplit('/').next().unwrap_or(&e.path);
+                    if base.eq_ignore_ascii_case(norm) && suggestions.len() < 3 {
+                        suggestions.push(e.path.as_str());
+                    }
+                }
+                if suggestions.is_empty() {
+                    for e in &self.catalog.entries {
+                        if e.path.to_ascii_lowercase().contains(&needle_low)
+                            && suggestions.len() < 3
+                        {
+                            suggestions.push(e.path.as_str());
+                        }
+                    }
+                }
+                if !suggestions.is_empty() {
+                    Err(TfsError::NotFound(format!(
+                        "'{m}' in '{arc_name}' (did you mean: {}?)",
+                        suggestions.join(", ")
+                    )))
+                } else if self.catalog.entries.len() <= 3 && !self.catalog.entries.is_empty() {
+                    let avail: Vec<&str> = self
+                        .catalog
+                        .entries
+                        .iter()
+                        .map(|e| e.path.as_str())
+                        .collect();
+                    Err(TfsError::NotFound(format!(
+                        "'{m}' in '{arc_name}' (available: {})",
+                        avail.join(", ")
+                    )))
+                } else {
+                    Err(TfsError::NotFound(format!(
+                        "'{m}' in '{arc_name}' (archive has {} entries)",
+                        self.catalog.entries.len()
+                    )))
+                }
+            }
             None => match self.catalog.entries.len() {
-                0 => Err(TfsError::NotFound("archive is empty".into())),
+                0 => Err(TfsError::NotFound(format!("archive '{arc_name}' is empty"))),
                 1 => Ok((0, &self.catalog.entries[0])),
-                n => Err(TfsError::InvalidFormat(format!(
-                    "archive contains {n} entries; specify a member with `<archive>:<path>`"
-                ))),
+                n => {
+                    let sample: Vec<&str> = self
+                        .catalog
+                        .entries
+                        .iter()
+                        .take(3)
+                        .map(|e| e.path.as_str())
+                        .collect();
+                    let suffix = if n > 3 { ", ..." } else { "" };
+                    Err(TfsError::InvalidFormat(format!(
+                        "archive '{arc_name}' contains {n} entries (e.g. {}{suffix}); specify a member with `{arc_name}:<path>`",
+                        sample.join(", ")
+                    )))
+                }
             },
         }
     }
@@ -304,6 +393,15 @@ impl Archive {
 
     /// Read and decompress physical block `block_id` (using cache + CRC32 verification).
     pub fn read_block(&self, block_id: u32) -> Result<Arc<Vec<u8>>> {
+        self.read_block_with_limits(block_id, CodecResourceLimits::default())
+    }
+
+    /// Read and decompress physical block `block_id` while applying optional codec memory limits.
+    pub fn read_block_with_limits(
+        &self,
+        block_id: u32,
+        limits: CodecResourceLimits,
+    ) -> Result<Arc<Vec<u8>>> {
         if let Some(hit) = self.block_cache.lock().unwrap().get(block_id) {
             return Ok(hit);
         }
@@ -351,9 +449,9 @@ impl Archive {
         let raw = match desc.dict_id {
             Some(did) => {
                 let dict = self.load_dict(did)?;
-                codec.decompress_with_dict(&comp, &dict, raw_len)?
+                codec.decompress_with_dict_and_limits(&comp, &dict, raw_len, limits)?
             }
-            None => codec.decompress(&comp, raw_len)?,
+            None => codec.decompress_with_limits(&comp, raw_len, limits)?,
         };
 
         if raw.len() as u64 != desc.raw_len {
@@ -371,7 +469,16 @@ impl Archive {
 
     /// Read a single named stream slice from a chunk without decoding other streams (column pruning!).
     pub fn read_stream_bytes(&self, sref: &StreamRef) -> Result<Vec<u8>> {
-        let blk = self.read_block(sref.block_id)?;
+        self.read_stream_bytes_with_limits(sref, CodecResourceLimits::default())
+    }
+
+    /// Read a single named stream slice while applying optional codec memory limits.
+    pub fn read_stream_bytes_with_limits(
+        &self,
+        sref: &StreamRef,
+        limits: CodecResourceLimits,
+    ) -> Result<Vec<u8>> {
+        let blk = self.read_block_with_limits(sref.block_id, limits)?;
         let start = usize::try_from(sref.offset_in_block)
             .map_err(|_| TfsError::InvalidFormat("stream offset exceeds usize".into()))?;
         let len = usize::try_from(sref.len)
@@ -387,17 +494,29 @@ impl Archive {
 
     /// Reconstruct the raw uncompressed bytes of a single chunk.
     pub fn read_chunk_bytes(&self, chunk: &ChunkDesc) -> Result<Vec<u8>> {
+        self.read_chunk_bytes_with_limits(chunk, CodecResourceLimits::default())
+    }
+
+    /// Reconstruct the raw uncompressed bytes of a single chunk while applying optional codec memory limits.
+    pub fn read_chunk_bytes_with_limits(
+        &self,
+        chunk: &ChunkDesc,
+        limits: CodecResourceLimits,
+    ) -> Result<Vec<u8>> {
         if chunk.transform == TransformKind::Raw {
             let sref = chunk
                 .streams
                 .first()
                 .ok_or_else(|| TfsError::InvalidFormat("raw chunk has no stream".into()))?;
-            return self.read_stream_bytes(sref);
+            return self.read_stream_bytes_with_limits(sref, limits);
         }
 
         let mut loaded: Vec<(String, Vec<u8>)> = Vec::with_capacity(chunk.streams.len());
         for sref in &chunk.streams {
-            loaded.push((sref.role.clone(), self.read_stream_bytes(sref)?));
+            loaded.push((
+                sref.role.clone(),
+                self.read_stream_bytes_with_limits(sref, limits)?,
+            ));
         }
         let refs: Vec<(&str, &[u8])> = loaded
             .iter()
@@ -495,6 +614,16 @@ impl Archive {
     /// Verify every dictionary CRC32, every block CRC32, and every entry's SHA-256 digest,
     /// collecting detailed diagnostic issues (block/dict IDs, archive byte offsets, and affected entry paths).
     pub fn verify_detailed(&self) -> VerifyReport {
+        self.verify_detailed_with_options(None, CodecResourceLimits::default())
+    }
+
+    /// Verify archive integrity with bounded worker threads, streaming chunk SHA-256 hashing,
+    /// and optional per-codec memory limits.
+    pub fn verify_detailed_with_options(
+        &self,
+        jobs: Option<usize>,
+        limits: CodecResourceLimits,
+    ) -> VerifyReport {
         let mut issues: Vec<VerifyIssue> = Vec::new();
         let mut bad_blocks = std::collections::HashSet::<u32>::new();
 
@@ -507,114 +636,168 @@ impl Archive {
                         bad_blocks.insert(blk.block_id);
                     }
                 }
+                let msg = match e {
+                    TfsError::Integrity(m) => m,
+                    other => other.to_string(),
+                };
                 issues.push(VerifyIssue {
                     kind: "dict".to_string(),
                     id: Some(dict.dict_id),
                     offset: Some(dict.offset),
                     len: Some(dict.len as u64),
-                    message: e.to_string(),
+                    message: msg,
                     affected_entries: affected,
                 });
             }
         }
 
+        let verify_pool: Option<rayon::ThreadPool> = jobs.and_then(|n| {
+            let max_work = self.catalog.blocks.len().max(self.catalog.entries.len());
+            let threads = n.clamp(1, max_allowed_jobs()).min(max_work.max(1));
+            if threads <= 1 {
+                None
+            } else {
+                rayon::ThreadPoolBuilder::new().num_threads(threads).build().ok()
+            }
+        });
+        let force_seq = jobs == Some(1);
+
         // 1. Verify all physical blocks can be read, pass CRC32, and decompress cleanly
-        let block_checks: Vec<Option<(u32, VerifyIssue)>> = (0..self.catalog.blocks.len() as u32)
-            .into_par_iter()
-            .map(|bid| {
-                if bad_blocks.contains(&bid) {
-                    return None;
+        let bad_blocks_ref = &bad_blocks;
+        let check_block = |bid: u32| -> Option<(u32, VerifyIssue)> {
+            if bad_blocks_ref.contains(&bid) {
+                return None;
+            }
+            match self.read_block_with_limits(bid, limits) {
+                Ok(_) => None,
+                Err(e) => {
+                    let desc = &self.catalog.blocks[bid as usize];
+                    let msg = match e {
+                        TfsError::Integrity(m) => m,
+                        other => other.to_string(),
+                    };
+                    Some((
+                        bid,
+                        VerifyIssue {
+                            kind: "block".to_string(),
+                            id: Some(bid),
+                            offset: Some(desc.offset),
+                            len: Some(desc.comp_len),
+                            message: msg,
+                            affected_entries: self.entries_affected_by_block(bid),
+                        },
+                    ))
                 }
-                match self.read_block(bid) {
-                    Ok(_) => None,
-                    Err(e) => {
-                        let desc = &self.catalog.blocks[bid as usize];
-                        Some((
-                            bid,
-                            VerifyIssue {
-                                kind: "block".to_string(),
-                                id: Some(bid),
-                                offset: Some(desc.offset),
-                                len: Some(desc.comp_len),
-                                message: e.to_string(),
-                                affected_entries: self.entries_affected_by_block(bid),
-                            },
-                        ))
-                    }
-                }
+            }
+        };
+        let block_checks: Vec<Option<(u32, VerifyIssue)>> = if force_seq {
+            (0..self.catalog.blocks.len() as u32)
+                .map(check_block)
+                .collect()
+        } else if let Some(ref pool) = verify_pool {
+            pool.install(|| {
+                (0..self.catalog.blocks.len() as u32)
+                    .into_par_iter()
+                    .map(check_block)
+                    .collect()
             })
-            .collect();
+        } else {
+            (0..self.catalog.blocks.len() as u32)
+                .into_par_iter()
+                .map(check_block)
+                .collect()
+        };
         for item in block_checks.into_iter().flatten() {
             bad_blocks.insert(item.0);
             issues.push(item.1);
         }
 
-        // 2. Verify SHA-256 of every strict entry and integrity of all dedup_of pointers
-        let entry_checks: Vec<Option<VerifyIssue>> = (0..self.catalog.entries.len())
-            .into_par_iter()
-            .map(|idx| {
-                let entry = &self.catalog.entries[idx];
-                if let Some(target_u32) = entry.dedup_of {
-                    let tidx = target_u32 as usize;
-                    if tidx == idx {
-                        return Some(VerifyIssue {
-                            kind: "entry".to_string(),
-                            id: Some(idx as u32),
-                            offset: None,
-                            len: Some(entry.raw_size),
-                            message: format!("{}: self-referential dedup_of", entry.path),
-                            affected_entries: vec![entry.path.clone()],
-                        });
-                    }
-                    let Some(target) = self.catalog.entries.get(tidx) else {
-                        return Some(VerifyIssue {
-                            kind: "entry".to_string(),
-                            id: Some(idx as u32),
-                            offset: None,
-                            len: Some(entry.raw_size),
-                            message: format!("{}: dedup_of target {tidx} out of range", entry.path),
-                            affected_entries: vec![entry.path.clone()],
-                        });
-                    };
-                    if target.dedup_of.is_some() {
-                        return Some(VerifyIssue {
-                            kind: "entry".to_string(),
-                            id: Some(idx as u32),
-                            offset: None,
-                            len: Some(entry.raw_size),
-                            message: format!("{}: chained dedup_of target {tidx}", entry.path),
-                            affected_entries: vec![entry.path.clone()],
-                        });
-                    }
-                    if entry.roundtrip_mode == RoundtripMode::Strict
-                        && (entry.raw_size != target.raw_size || entry.sha256 != target.sha256)
-                    {
-                        return Some(VerifyIssue {
-                            kind: "entry".to_string(),
-                            id: Some(idx as u32),
-                            offset: None,
-                            len: Some(entry.raw_size),
-                            message: format!(
-                                "{}: dedup_of metadata mismatch against '{}'",
-                                entry.path, target.path
-                            ),
-                            affected_entries: vec![entry.path.clone()],
-                        });
-                    }
-                    return None;
+        // 2. Verify SHA-256 of every strict entry (streaming chunk-by-chunk!) and integrity of dedup_of pointers
+        let check_entry = |idx: usize| -> Option<VerifyIssue> {
+            let entry = &self.catalog.entries[idx];
+            if let Some(target_u32) = entry.dedup_of {
+                let tidx = target_u32 as usize;
+                if tidx == idx {
+                    return Some(VerifyIssue {
+                        kind: "entry".to_string(),
+                        id: Some(idx as u32),
+                        offset: None,
+                        len: Some(entry.raw_size),
+                        message: format!("{}: self-referential dedup_of", entry.path),
+                        affected_entries: vec![entry.path.clone()],
+                    });
                 }
-
-                // Skip entries whose backing block already failed above (already listed in affected_entries)
-                if entry
-                    .chunks
-                    .iter()
-                    .any(|c| c.streams.iter().any(|s| bad_blocks.contains(&s.block_id)))
+                let Some(target) = self.catalog.entries.get(tidx) else {
+                    return Some(VerifyIssue {
+                        kind: "entry".to_string(),
+                        id: Some(idx as u32),
+                        offset: None,
+                        len: Some(entry.raw_size),
+                        message: format!("{}: dedup_of target {tidx} out of range", entry.path),
+                        affected_entries: vec![entry.path.clone()],
+                    });
+                };
+                if target.dedup_of.is_some() {
+                    return Some(VerifyIssue {
+                        kind: "entry".to_string(),
+                        id: Some(idx as u32),
+                        offset: None,
+                        len: Some(entry.raw_size),
+                        message: format!("{}: chained dedup_of target {tidx}", entry.path),
+                        affected_entries: vec![entry.path.clone()],
+                    });
+                }
+                if entry.roundtrip_mode == RoundtripMode::Strict
+                    && (entry.raw_size != target.raw_size || entry.sha256 != target.sha256)
                 {
-                    return None;
+                    return Some(VerifyIssue {
+                        kind: "entry".to_string(),
+                        id: Some(idx as u32),
+                        offset: None,
+                        len: Some(entry.raw_size),
+                        message: format!(
+                            "{}: dedup_of metadata mismatch against '{}'",
+                            entry.path, target.path
+                        ),
+                        affected_entries: vec![entry.path.clone()],
+                    });
                 }
+                return None;
+            }
 
-                let bytes = match self.read_entry_bytes(idx) {
-                    Ok(b) => b,
+            // Skip entries whose backing block already failed above (already listed in affected_entries)
+            if entry
+                .chunks
+                .iter()
+                .any(|c| c.streams.iter().any(|s| bad_blocks.contains(&s.block_id)))
+            {
+                return None;
+            }
+
+            let chunks = match self.entry_chunks(idx) {
+                Ok(c) => c,
+                Err(e) => {
+                    return Some(VerifyIssue {
+                        kind: "entry".to_string(),
+                        id: Some(idx as u32),
+                        offset: None,
+                        len: Some(entry.raw_size),
+                        message: format!("{}: {e}", entry.path),
+                        affected_entries: vec![entry.path.clone()],
+                    });
+                }
+            };
+
+            let mut hasher = Sha256::new();
+            let mut total_bytes = 0u64;
+            for chunk in chunks {
+                match self.read_chunk_bytes_with_limits(chunk, limits) {
+                    Ok(bytes) => {
+                        total_bytes += bytes.len() as u64;
+                        if entry.roundtrip_mode == RoundtripMode::Strict {
+                            hasher.update(&bytes);
+                        }
+                    }
                     Err(e) => {
                         return Some(VerifyIssue {
                             kind: "entry".to_string(),
@@ -625,45 +808,58 @@ impl Archive {
                             affected_entries: vec![entry.path.clone()],
                         });
                     }
-                };
-                if entry.roundtrip_mode == RoundtripMode::Strict {
-                    if bytes.len() as u64 != entry.raw_size {
-                        return Some(VerifyIssue {
-                            kind: "entry".to_string(),
-                            id: Some(idx as u32),
-                            offset: None,
-                            len: Some(entry.raw_size),
-                            message: format!(
-                                "{}: size mismatch (expected {}, got {})",
-                                entry.path,
-                                entry.raw_size,
-                                bytes.len()
-                            ),
-                            affected_entries: vec![entry.path.clone()],
-                        });
-                    }
-                    let mut hasher = Sha256::new();
-                    hasher.update(&bytes);
-                    let got: [u8; 32] = hasher.finalize().into();
-                    if got != entry.sha256 {
-                        return Some(VerifyIssue {
-                            kind: "entry".to_string(),
-                            id: Some(idx as u32),
-                            offset: None,
-                            len: Some(entry.raw_size),
-                            message: format!(
-                                "{}: SHA-256 mismatch (expected {}, got {})",
-                                entry.path,
-                                sha256_hex(&entry.sha256),
-                                sha256_hex(&got)
-                            ),
-                            affected_entries: vec![entry.path.clone()],
-                        });
-                    }
                 }
-                None
+            }
+
+            if entry.roundtrip_mode == RoundtripMode::Strict {
+                if total_bytes != entry.raw_size {
+                    return Some(VerifyIssue {
+                        kind: "entry".to_string(),
+                        id: Some(idx as u32),
+                        offset: None,
+                        len: Some(entry.raw_size),
+                        message: format!(
+                            "{}: size mismatch (expected {}, got {})",
+                            entry.path, entry.raw_size, total_bytes
+                        ),
+                        affected_entries: vec![entry.path.clone()],
+                    });
+                }
+                let got: [u8; 32] = hasher.finalize().into();
+                if got != entry.sha256 {
+                    return Some(VerifyIssue {
+                        kind: "entry".to_string(),
+                        id: Some(idx as u32),
+                        offset: None,
+                        len: Some(entry.raw_size),
+                        message: format!(
+                            "{}: SHA-256 mismatch (expected {}, got {})",
+                            entry.path,
+                            sha256_hex(&entry.sha256),
+                            sha256_hex(&got)
+                        ),
+                        affected_entries: vec![entry.path.clone()],
+                    });
+                }
+            }
+            None
+        };
+
+        let entry_checks: Vec<Option<VerifyIssue>> = if force_seq {
+            (0..self.catalog.entries.len()).map(check_entry).collect()
+        } else if let Some(ref pool) = verify_pool {
+            pool.install(|| {
+                (0..self.catalog.entries.len())
+                    .into_par_iter()
+                    .map(check_entry)
+                    .collect()
             })
-            .collect();
+        } else {
+            (0..self.catalog.entries.len())
+                .into_par_iter()
+                .map(check_entry)
+                .collect()
+        };
         for issue in entry_checks.into_iter().flatten() {
             issues.push(issue);
         }
@@ -678,9 +874,80 @@ impl Archive {
         }
     }
 
+    /// Verify archive integrity with optional `jobs` and `mem_budget_bytes` (restoring the archive's
+    /// block cache capacity afterwards).
+    pub fn verify_detailed_with_budget(
+        &self,
+        jobs: Option<usize>,
+        mem_budget_bytes: Option<u64>,
+    ) -> Result<VerifyReport> {
+        crate::codec::validate_jobs(jobs)?;
+        if let Some(budget) = mem_budget_bytes {
+            if budget < crate::codec::MIN_MEM_BUDGET_BYTES {
+                return Err(TfsError::InvalidFormat(format!(
+                    "mem_budget ({budget} B) is too small; minimum is 1 MiB ({} B)",
+                    crate::codec::MIN_MEM_BUDGET_BYTES
+                )));
+            }
+        }
+        let Some(budget) = mem_budget_bytes else {
+            return Ok(self.verify_detailed_with_options(jobs, CodecResourceLimits::default()));
+        };
+
+        let avail_cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let req_jobs = jobs.unwrap_or(avail_cores).max(1);
+        let reserve = (budget / 5).min(8 * 1024 * 1024);
+        let usable = budget
+            .saturating_sub(reserve)
+            .max(crate::codec::MIN_MEM_BUDGET_BYTES);
+        let cache_cap = if budget < 8 * 1024 * 1024 {
+            0usize
+        } else {
+            usize::try_from(usable / 4)
+                .unwrap_or(64 * 1024 * 1024)
+                .min(64 * 1024 * 1024)
+        };
+        let worker_budget = usable
+            .saturating_sub(cache_cap as u64)
+            .max(crate::codec::MIN_MEM_BUDGET_BYTES);
+        let max_blk_raw = self
+            .catalog
+            .blocks
+            .iter()
+            .map(|b| b.raw_len)
+            .max()
+            .unwrap_or(256 * 1024)
+            .clamp(64 * 1024, 16 * 1024 * 1024);
+        let per_worker_min = max_blk_raw.saturating_mul(2).saturating_add(4 * 1024 * 1024);
+        let max_workers = (worker_budget / per_worker_min.max(1)).max(1) as usize;
+        let effective_jobs = req_jobs.min(max_workers).max(1);
+        let per_worker_limit = (worker_budget / effective_jobs as u64).max(256 * 1024);
+
+        let prev_cache = self.set_block_cache_max_bytes(cache_cap);
+        let rep = self.verify_detailed_with_options(
+            Some(effective_jobs),
+            CodecResourceLimits {
+                max_mem_bytes: Some(per_worker_limit),
+            },
+        );
+        let _ = self.set_block_cache_max_bytes(prev_cache);
+        Ok(rep)
+    }
+
     /// Verify every dictionary CRC32, every block CRC32, and every entry's SHA-256 digest.
     pub fn verify(&self) -> Result<VerifyReport> {
-        let rep = self.verify_detailed();
+        self.verify_with_options(None, CodecResourceLimits::default())
+    }
+
+    /// Verify archive integrity with explicit worker count and per-codec memory limits.
+    pub fn verify_with_options(
+        &self,
+        jobs: Option<usize>,
+        limits: CodecResourceLimits,
+    ) -> Result<VerifyReport> {
+        let rep = self.verify_detailed_with_options(jobs, limits);
         if rep.ok {
             Ok(rep)
         } else {

@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use memchr::memmem;
@@ -9,6 +11,8 @@ use rayon::prelude::*;
 use regex::RegexBuilder;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+
+use crate::codec::{validate_jobs, CodecResourceLimits, MIN_MEM_BUDGET_BYTES};
 
 use crate::container::{sha256_hex, Archive, ChunkDesc, EntryDesc, RoundtripMode, TransformKind};
 use crate::error::{Result, TfsError};
@@ -282,46 +286,311 @@ fn ensure_safe_parent_dirs(dest_dir: &Path, canon_dest: &Path, target: &Path) ->
     Ok(())
 }
 
-/// Open `target` safely for extraction: never follow symlinks, and refuse to overwrite unless `force` is true.
-fn open_unpack_target(target: &Path, force: bool) -> Result<File> {
-    match fs::symlink_metadata(target) {
-        Ok(md) => {
-            if md.file_type().is_symlink() {
+/// Configuration options for unpacking a `.tfs` archive.
+#[derive(Debug, Clone)]
+pub struct UnpackOptions {
+    pub globs: Vec<String>,
+    pub verify_sha256: bool,
+    pub force: bool,
+    /// Maximum worker threads (`None` = auto-detect available CPU cores).
+    pub jobs: Option<usize>,
+    /// Soft total memory budget in bytes (`None` = default 64 MiB cache & unbounded codec decoder).
+    pub mem_budget_bytes: Option<u64>,
+}
+
+impl Default for UnpackOptions {
+    fn default() -> Self {
+        Self {
+            globs: Vec::new(),
+            verify_sha256: true,
+            force: false,
+            jobs: None,
+            mem_budget_bytes: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct UnpackResourcePlan {
+    effective_jobs: usize,
+    cache_max_bytes: Option<usize>,
+    codec_limits: CodecResourceLimits,
+}
+
+impl UnpackResourcePlan {
+    fn build(arc: &Archive, opts: &UnpackOptions) -> Result<Self> {
+        validate_jobs(opts.jobs)?;
+        if let Some(budget) = opts.mem_budget_bytes {
+            if budget < MIN_MEM_BUDGET_BYTES {
                 return Err(TfsError::InvalidFormat(format!(
-                    "refusing to overwrite symlink during unpack: {}",
-                    target.display()
-                )));
-            }
-            if md.is_dir() {
-                return Err(TfsError::InvalidFormat(format!(
-                    "refusing to overwrite directory with file: {}",
-                    target.display()
-                )));
-            }
-            if !force {
-                return Err(TfsError::AlreadyExists(format!(
-                    "refusing to overwrite existing file '{}' (pass --force to overwrite)",
-                    target.display()
+                    "mem_budget ({budget} B) is too small; minimum is 1 MiB ({MIN_MEM_BUDGET_BYTES} B)"
                 )));
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(TfsError::Io(e)),
+
+        let avail_cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let req_jobs = opts.jobs.unwrap_or(avail_cores).max(1);
+
+        let Some(budget) = opts.mem_budget_bytes else {
+            return Ok(Self {
+                effective_jobs: req_jobs,
+                cache_max_bytes: None,
+                codec_limits: CodecResourceLimits::default(),
+            });
+        };
+
+        let reserve = (budget / 5).min(8 * 1024 * 1024);
+        let usable = budget.saturating_sub(reserve).max(MIN_MEM_BUDGET_BYTES);
+        let cache_bytes = if budget < 8 * 1024 * 1024 {
+            0usize
+        } else {
+            usize::try_from(usable / 4)
+                .unwrap_or(64 * 1024 * 1024)
+                .min(64 * 1024 * 1024)
+        };
+        let worker_pool_budget = usable.saturating_sub(cache_bytes as u64).max(MIN_MEM_BUDGET_BYTES);
+
+        // Estimate per-worker decompression footprint from catalog block sizes & codecs
+        let max_blk_raw = arc
+            .catalog()
+            .blocks
+            .iter()
+            .map(|b| b.raw_len)
+            .max()
+            .unwrap_or(256 * 1024)
+            .clamp(64 * 1024, 16 * 1024 * 1024);
+        let max_codec_min = arc
+            .catalog()
+            .blocks
+            .iter()
+            .filter_map(|b| arc.registry().get(&b.codec_id).ok())
+            .map(|c| c.min_decompress_mem_bytes())
+            .max()
+            .unwrap_or(2 * 1024 * 1024);
+        let per_worker_min = max_blk_raw.saturating_mul(2).saturating_add(max_codec_min);
+        let max_workers_by_mem = (worker_pool_budget / per_worker_min.max(1)).max(1) as usize;
+        let effective_jobs = req_jobs.min(max_workers_by_mem).max(1);
+        let per_worker_decoder_limit = (worker_pool_budget / effective_jobs as u64).max(256 * 1024);
+
+        Ok(Self {
+            effective_jobs,
+            cache_max_bytes: Some(cache_bytes),
+            codec_limits: CodecResourceLimits {
+                max_mem_bytes: Some(per_worker_decoder_limit),
+            },
+        })
+    }
+}
+
+fn check_unpack_target_safety(target: &Path, force: bool) -> Result<bool> {
+    match fs::symlink_metadata(target) {
+        Ok(md) if md.file_type().is_symlink() => Err(TfsError::InvalidFormat(format!(
+            "refusing to overwrite symlink during unpack: {}",
+            target.display()
+        ))),
+        Ok(md) if md.is_dir() => Err(TfsError::InvalidFormat(format!(
+            "refusing to overwrite directory with file: {}",
+            target.display()
+        ))),
+        Ok(_) if !force => Err(TfsError::AlreadyExists(format!(
+            "destination file '{}' already exists",
+            target.display()
+        ))),
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(TfsError::Io(e)),
+    }
+}
+
+struct UnpackTempGuard {
+    path: Option<PathBuf>,
+}
+
+impl UnpackTempGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
     }
 
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true);
-    if force {
-        opts.create(true).truncate(true);
-        #[cfg(target_os = "linux")]
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for UnpackTempGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+static UNPACK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn create_unpack_sibling_tempfile(target: &Path) -> Result<(PathBuf, File)> {
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let stem = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("entry");
+    let pid = std::process::id();
+    for attempt in 0u32..64 {
+        let seq = UNPACK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_path = parent.join(format!(".{stem}.tfs_unpack.{pid}.{nanos}.{seq}.{attempt}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(0x20000); // O_NOFOLLOW
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(TfsError::Io(e)),
+        }
+    }
+    Err(TfsError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to create unique temporary unpack file",
+    )))
+}
+
+fn commit_staged_unpack_file(tmp_path: &Path, target: &Path, force: bool) -> Result<()> {
+    // Re-verify symlink / directory / overwrite safety right before publishing
+    check_unpack_target_safety(target, force)?;
+    if force {
+        fs::rename(tmp_path, target)?;
+        Ok(())
+    } else {
+        // Atomic non-clobbering publish via hard_link + unlink when supported
+        match fs::hard_link(tmp_path, target) {
+            Ok(()) => {
+                let _ = fs::remove_file(tmp_path);
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(
+                TfsError::AlreadyExists(format!("destination file '{}' already exists", target.display())),
+            ),
+            Err(_) => {
+                check_unpack_target_safety(target, false)?;
+                fs::rename(tmp_path, target)?;
+                Ok(())
+            }
+        }
+    }
+}
+
+fn extract_entry_streaming(
+    arc: &Archive,
+    entry_idx: usize,
+    target: &Path,
+    verify_sha256: bool,
+    force: bool,
+    codec_limits: CodecResourceLimits,
+    chunk_pool: Option<&rayon::ThreadPool>,
+    chunk_batch_size: usize,
+) -> Result<u64> {
+    let entry = &arc.entries()[entry_idx];
+    let chunks = arc.entry_chunks(entry_idx)?;
+
+    // Fast path for empty or single-chunk entries: decode & verify in RAM before writing
+    if chunks.len() <= 1 {
+        let data = if let Some(chunk) = chunks.first() {
+            arc.read_chunk_bytes_with_limits(chunk, codec_limits)?
+        } else {
+            Vec::new()
+        };
+        if verify_sha256 && entry.roundtrip_mode == RoundtripMode::Strict {
+            let mut hasher = Sha256::new();
+            hasher.update(&data);
+            let got: [u8; 32] = hasher.finalize().into();
+            if got != entry.sha256 {
+                return Err(TfsError::Integrity(format!(
+                    "{}: SHA-256 mismatch during unpack",
+                    entry.path
+                )));
+            }
+        }
+        let (tmp_path, mut tmp_file) = create_unpack_sibling_tempfile(target)?;
+        let mut guard = UnpackTempGuard::new(tmp_path.clone());
+        tmp_file.write_all(&data)?;
+        tmp_file.flush()?;
+        drop(tmp_file);
+        #[cfg(unix)]
+        if entry.unix_mode != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let safe_mode = entry.unix_mode & 0o0777;
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(safe_mode));
+        }
+        commit_staged_unpack_file(&tmp_path, target, force)?;
+        guard.disarm();
+        return Ok(data.len() as u64);
+    }
+
+    // Multi-chunk streaming path: stage into a sibling tempfile, verify SHA-256, then atomically publish
+    let (tmp_path, file) = create_unpack_sibling_tempfile(target)?;
+    let mut guard = UnpackTempGuard::new(tmp_path.clone());
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut total_written = 0u64;
+
+    if let Some(pool) = chunk_pool {
+        let batch_n = chunk_batch_size.max(1);
+        for batch in chunks.chunks(batch_n) {
+            let decoded: Vec<Result<Vec<u8>>> = pool.install(|| {
+                batch
+                    .par_iter()
+                    .map(|c| arc.read_chunk_bytes_with_limits(c, codec_limits))
+                    .collect()
+            });
+            for res in decoded {
+                let bytes = res?;
+                if verify_sha256 && entry.roundtrip_mode == RoundtripMode::Strict {
+                    hasher.update(&bytes);
+                }
+                writer.write_all(&bytes)?;
+                total_written += bytes.len() as u64;
+            }
         }
     } else {
-        opts.create_new(true);
+        for chunk in chunks {
+            let bytes = arc.read_chunk_bytes_with_limits(chunk, codec_limits)?;
+            if verify_sha256 && entry.roundtrip_mode == RoundtripMode::Strict {
+                hasher.update(&bytes);
+            }
+            writer.write_all(&bytes)?;
+            total_written += bytes.len() as u64;
+        }
     }
-    Ok(opts.open(target)?)
+    writer.flush()?;
+    drop(writer);
+
+    if verify_sha256 && entry.roundtrip_mode == RoundtripMode::Strict {
+        let got: [u8; 32] = hasher.finalize().into();
+        if got != entry.sha256 {
+            return Err(TfsError::Integrity(format!(
+                "{}: SHA-256 mismatch during unpack",
+                entry.path
+            )));
+        }
+    }
+
+    #[cfg(unix)]
+    if entry.unix_mode != 0 {
+        use std::os::unix::fs::PermissionsExt;
+        let safe_mode = entry.unix_mode & 0o0777;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(safe_mode));
+    }
+
+    commit_staged_unpack_file(&tmp_path, target, force)?;
+    guard.disarm();
+    Ok(total_written)
 }
 
 /// Extract all or glob-filtered entries from `arc` into `dest_dir`, refusing to overwrite existing files.
@@ -342,75 +611,179 @@ pub fn unpack_archive_with_options(
     verify_sha256: bool,
     force: bool,
 ) -> Result<UnpackSummary> {
+    unpack_archive_configured(
+        arc,
+        dest_dir,
+        &UnpackOptions {
+            globs: globs.to_vec(),
+            verify_sha256,
+            force,
+            jobs: None,
+            mem_budget_bytes: None,
+        },
+    )
+}
+
+struct CacheCapGuard<'a> {
+    arc: &'a Archive,
+    prev: Option<usize>,
+}
+
+impl<'a> CacheCapGuard<'a> {
+    fn apply(arc: &'a Archive, new_cap: Option<usize>) -> Self {
+        let prev = new_cap.map(|cap| arc.set_block_cache_max_bytes(cap));
+        Self { arc, prev }
+    }
+}
+
+impl Drop for CacheCapGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(prev) = self.prev.take() {
+            let _ = self.arc.set_block_cache_max_bytes(prev);
+        }
+    }
+}
+
+/// Extract all or glob-filtered entries from `arc` into `dest_dir` with full concurrency and memory controls.
+pub fn unpack_archive_configured(
+    arc: &Archive,
+    dest_dir: &Path,
+    opts: &UnpackOptions,
+) -> Result<UnpackSummary> {
+    let plan = UnpackResourcePlan::build(arc, opts)?;
+    let _cache_guard = CacheCapGuard::apply(arc, plan.cache_max_bytes);
+
     let matches = find_entries(
         arc,
         &FindFilter {
-            globs: globs.to_vec(),
+            globs: opts.globs.clone(),
             ..Default::default()
         },
     )?;
 
+    if matches.is_empty() && !opts.globs.is_empty() {
+        return Ok(UnpackSummary {
+            files_extracted: 0,
+            bytes_extracted: 0,
+            dest_dir: dest_dir.display().to_string(),
+        });
+    }
+
     fs::create_dir_all(dest_dir)?;
     let canon_dest = fs::canonicalize(dest_dir)?;
-    let mut files_extracted = 0usize;
-    let mut bytes_extracted = 0u64;
 
+    // Sequential safety pre-flight: validate paths, create parent dirs safely, and check overwrites
+    struct PlannedExtraction {
+        entry_idx: usize,
+        target: PathBuf,
+        first_block_id: u32,
+    }
+    let mut planned = Vec::with_capacity(matches.len());
+    let mut seen_targets = std::collections::HashSet::with_capacity(matches.len());
     for m in matches {
         let entry = &arc.entries()[m.index];
         let target = sanitize_dest_path(dest_dir, &entry.path)?;
+        if !seen_targets.insert(target.clone()) {
+            return Err(TfsError::InvalidFormat(format!(
+                "archive contains colliding extraction path: {}",
+                target.display()
+            )));
+        }
         ensure_safe_parent_dirs(dest_dir, &canon_dest, &target)?;
+        let _ = check_unpack_target_safety(&target, opts.force)?;
+        let first_block_id = arc
+            .entry_chunks(m.index)
+            .ok()
+            .and_then(|cs| cs.first())
+            .and_then(|c| c.streams.first())
+            .map(|s| s.block_id)
+            .unwrap_or(u32::MAX);
+        planned.push(PlannedExtraction {
+            entry_idx: m.index,
+            target,
+            first_block_id,
+        });
+    }
 
-        // Check overwrite / symlink safety before spending CPU decompressing
-        match fs::symlink_metadata(&target) {
-            Ok(md) if md.file_type().is_symlink() => {
-                return Err(TfsError::InvalidFormat(format!(
-                    "refusing to overwrite symlink during unpack: {}",
-                    target.display()
-                )));
-            }
-            Ok(md) if md.is_dir() => {
-                return Err(TfsError::InvalidFormat(format!(
-                    "refusing to overwrite directory with file: {}",
-                    target.display()
-                )));
-            }
-            Ok(_) if !force => {
-                return Err(TfsError::AlreadyExists(format!(
-                    "refusing to overwrite existing file '{}' (pass --force to overwrite)",
-                    target.display()
-                )));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(TfsError::Io(e)),
+    let mut files_extracted = 0usize;
+    let mut bytes_extracted = 0u64;
+
+    if plan.effective_jobs > 1 && planned.len() > 1 {
+        // Group entries by backing block_id for block-cache locality during parallel unpack
+        planned.sort_by_key(|p| (p.first_block_id, p.entry_idx));
+        let threads = plan.effective_jobs.min(planned.len()).max(1);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .map_err(|e| {
+                TfsError::Io(std::io::Error::other(format!(
+                    "worker pool init failed: {e}"
+                )))
+            })?;
+        let results: Vec<Result<u64>> = pool.install(|| {
+            planned
+                .par_iter()
+                .map(|p| {
+                    extract_entry_streaming(
+                        arc,
+                        p.entry_idx,
+                        &p.target,
+                        opts.verify_sha256,
+                        opts.force,
+                        plan.codec_limits,
+                        None,
+                        1,
+                    )
+                })
+                .collect()
+        });
+        for r in results {
+            bytes_extracted += r?;
+            files_extracted += 1;
         }
-
-        let data = arc.read_entry_bytes(m.index)?;
-
-        if verify_sha256 && entry.roundtrip_mode == RoundtripMode::Strict {
-            let mut hasher = Sha256::new();
-            hasher.update(&data);
-            let got: [u8; 32] = hasher.finalize().into();
-            if got != entry.sha256 {
-                return Err(TfsError::Integrity(format!(
-                    "{}: SHA-256 mismatch during unpack",
-                    entry.path
-                )));
-            }
+    } else if plan.effective_jobs > 1 && planned.len() == 1 {
+        let p = &planned[0];
+        let chunk_cnt = arc.entry_chunks(p.entry_idx)?.len();
+        let threads = plan.effective_jobs.min(chunk_cnt).max(1);
+        let pool = if threads > 1 {
+            Some(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .map_err(|e| {
+                        TfsError::Io(std::io::Error::other(format!(
+                            "worker pool init failed: {e}"
+                        )))
+                    })?,
+            )
+        } else {
+            None
+        };
+        bytes_extracted += extract_entry_streaming(
+            arc,
+            p.entry_idx,
+            &p.target,
+            opts.verify_sha256,
+            opts.force,
+            plan.codec_limits,
+            pool.as_ref(),
+            plan.effective_jobs,
+        )?;
+        files_extracted = 1;
+    } else {
+        for p in &planned {
+            bytes_extracted += extract_entry_streaming(
+                arc,
+                p.entry_idx,
+                &p.target,
+                opts.verify_sha256,
+                opts.force,
+                plan.codec_limits,
+                None,
+                1,
+            )?;
+            files_extracted += 1;
         }
-
-        let mut f = open_unpack_target(&target, force)?;
-        f.write_all(&data)?;
-
-        #[cfg(unix)]
-        if entry.unix_mode != 0 {
-            use std::os::unix::fs::PermissionsExt;
-            let safe_mode = entry.unix_mode & 0o0777;
-            let _ = fs::set_permissions(&target, fs::Permissions::from_mode(safe_mode));
-        }
-
-        files_extracted += 1;
-        bytes_extracted += data.len() as u64;
     }
 
     Ok(UnpackSummary {
@@ -429,7 +802,28 @@ pub fn unpack_entry_to_file(
     verify_sha256: bool,
     force: bool,
 ) -> Result<UnpackSummary> {
-    let entry = arc.entries().get(entry_idx).ok_or_else(|| {
+    unpack_entry_to_file_configured(
+        arc,
+        entry_idx,
+        dest_file,
+        &UnpackOptions {
+            globs: Vec::new(),
+            verify_sha256,
+            force,
+            jobs: None,
+            mem_budget_bytes: None,
+        },
+    )
+}
+
+/// Extract a single archive entry directly to `dest_file` with full concurrency and memory controls.
+pub fn unpack_entry_to_file_configured(
+    arc: &Archive,
+    entry_idx: usize,
+    dest_file: &Path,
+    opts: &UnpackOptions,
+) -> Result<UnpackSummary> {
+    let _entry = arc.entries().get(entry_idx).ok_or_else(|| {
         TfsError::InvalidFormat(format!("invalid entry index {entry_idx} during unpack"))
     })?;
     if dest_file.as_os_str().is_empty() {
@@ -438,44 +832,10 @@ pub fn unpack_entry_to_file(
         ));
     }
 
-    // Check overwrite / symlink / directory safety before decompressing
-    match fs::symlink_metadata(dest_file) {
-        Ok(md) if md.file_type().is_symlink() => {
-            return Err(TfsError::InvalidFormat(format!(
-                "refusing to overwrite symlink during unpack: {}",
-                dest_file.display()
-            )));
-        }
-        Ok(md) if md.is_dir() => {
-            return Err(TfsError::InvalidFormat(format!(
-                "refusing to overwrite directory with file: {}",
-                dest_file.display()
-            )));
-        }
-        Ok(_) if !force => {
-            return Err(TfsError::AlreadyExists(format!(
-                "refusing to overwrite existing file '{}' (pass --force to overwrite)",
-                dest_file.display()
-            )));
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(TfsError::Io(e)),
-    }
+    let plan = UnpackResourcePlan::build(arc, opts)?;
+    let _cache_guard = CacheCapGuard::apply(arc, plan.cache_max_bytes);
 
-    let data = arc.read_entry_bytes(entry_idx)?;
-
-    if verify_sha256 && entry.roundtrip_mode == RoundtripMode::Strict {
-        let mut hasher = Sha256::new();
-        hasher.update(&data);
-        let got: [u8; 32] = hasher.finalize().into();
-        if got != entry.sha256 {
-            return Err(TfsError::Integrity(format!(
-                "{}: SHA-256 mismatch during unpack",
-                entry.path
-            )));
-        }
-    }
+    let _ = check_unpack_target_safety(dest_file, opts.force)?;
 
     if let Some(parent) = dest_file.parent() {
         if !parent.as_os_str().is_empty() {
@@ -483,19 +843,37 @@ pub fn unpack_entry_to_file(
         }
     }
 
-    let mut f = open_unpack_target(dest_file, force)?;
-    f.write_all(&data)?;
+    let chunk_cnt = arc.entry_chunks(entry_idx)?.len();
+    let threads = plan.effective_jobs.min(chunk_cnt).max(1);
+    let pool = if threads > 1 {
+        Some(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .map_err(|e| {
+                    TfsError::Io(std::io::Error::other(format!(
+                        "worker pool init failed: {e}"
+                    )))
+                })?,
+        )
+    } else {
+        None
+    };
 
-    #[cfg(unix)]
-    if entry.unix_mode != 0 {
-        use std::os::unix::fs::PermissionsExt;
-        let safe_mode = entry.unix_mode & 0o0777;
-        let _ = fs::set_permissions(dest_file, fs::Permissions::from_mode(safe_mode));
-    }
+    let written = extract_entry_streaming(
+        arc,
+        entry_idx,
+        dest_file,
+        opts.verify_sha256,
+        opts.force,
+        plan.codec_limits,
+        pool.as_ref(),
+        plan.effective_jobs,
+    )?;
 
     Ok(UnpackSummary {
         files_extracted: 1,
-        bytes_extracted: data.len() as u64,
+        bytes_extracted: written,
         dest_dir: dest_file.display().to_string(),
     })
 }
@@ -1337,6 +1715,74 @@ fn fill_cross_chunk_context(
     Ok(())
 }
 
+/// Fallback whole-entry grep for entries with unaligned chunks (`entry.line_count.is_none()`).
+fn grep_unaligned_bytes(
+    bytes: &[u8],
+    entry_path: &str,
+    matcher: &Matcher,
+    opts: &GrepOptions,
+    cap: usize,
+) -> Vec<GrepMatch> {
+    let before_ctx = opts.effective_before_context();
+    let after_ctx = opts.effective_after_context();
+    let has_context = before_ctx > 0 || after_ctx > 0;
+    let mut out = Vec::new();
+    if !has_context && !opts.invert_match {
+        if let Matcher::FixedExact { ref finder, .. } = matcher {
+            grep_bytes_fixed_fast(
+                bytes,
+                finder,
+                0,
+                entry_path,
+                cap,
+                opts.files_with_matches,
+                &mut out,
+            );
+            return out;
+        }
+    }
+    let mut lines: Vec<&[u8]> = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let end = match memchr::memchr(b'\n', &bytes[pos..]) {
+            Some(rel) => pos + rel,
+            None => bytes.len(),
+        };
+        let mut s = &bytes[pos..end];
+        if s.ends_with(b"\r") {
+            s = &s[..s.len() - 1];
+        }
+        lines.push(s);
+        pos = if end < bytes.len() { end + 1 } else { bytes.len() };
+    }
+    for (i, &line) in lines.iter().enumerate() {
+        if out.len() >= cap {
+            break;
+        }
+        if matcher.is_match_bytes(line) != opts.invert_match {
+            let b_start = i.saturating_sub(before_ctx);
+            let a_end = (i + 1 + after_ctx).min(lines.len());
+            let before = (b_start..i)
+                .map(|j| (j as u64 + 1, String::from_utf8_lossy(lines[j]).into_owned()))
+                .collect();
+            let after = ((i + 1)..a_end)
+                .map(|j| (j as u64 + 1, String::from_utf8_lossy(lines[j]).into_owned()))
+                .collect();
+            out.push(GrepMatch {
+                path: entry_path.to_string(),
+                line_number: i as u64 + 1,
+                text: String::from_utf8_lossy(line).into_owned(),
+                before,
+                after,
+            });
+            if opts.files_with_matches {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// Parallel grep across matching archive members and multi-chunk files (skips binary entries).
 pub fn grep_archive(arc: &Archive, opts: &GrepOptions) -> Result<GrepReport> {
     let matcher = Matcher::build(&opts.pattern, opts.fixed_string, opts.ignore_case)?;
@@ -1389,49 +1835,61 @@ pub fn grep_archive(arc: &Archive, opts: &GrepOptions) -> Result<GrepReport> {
         let idx = target_indices[0];
         let entry = &arc.entries()[idx];
         let chunks = arc.entry_chunks(idx)?;
-        let total_lines = entry.line_count.unwrap_or_else(|| {
-            chunks
-                .last()
-                .map(|c| c.line_start + c.line_count)
-                .unwrap_or(0)
-        });
-        let chunk_res: Vec<Result<Vec<GrepMatch>>> = chunks
-            .par_iter()
-            .map(|chunk| {
-                let mut cm = grep_single_chunk(arc, chunk, &entry.path, &matcher, opts, probe_cap)?;
-                if has_context && chunks.len() > 1 && !opts.files_with_matches {
-                    fill_cross_chunk_context(
-                        arc,
-                        idx,
-                        chunk,
-                        before_ctx,
-                        after_ctx,
-                        total_lines,
-                        &mut cm,
-                    )?;
+        if entry.line_count.is_none() && chunks.len() > 1 {
+            let bytes = arc.read_entry_bytes(idx)?;
+            let matches = grep_unaligned_bytes(&bytes, &entry.path, &matcher, opts, probe_cap);
+            vec![Ok((entry.path.clone(), matches))]
+        } else {
+            let total_lines = entry.line_count.unwrap_or_else(|| {
+                chunks
+                    .last()
+                    .map(|c| c.line_start + c.line_count)
+                    .unwrap_or(0)
+            });
+            let chunk_res: Vec<Result<Vec<GrepMatch>>> = chunks
+                .par_iter()
+                .map(|chunk| {
+                    let mut cm = grep_single_chunk(arc, chunk, &entry.path, &matcher, opts, probe_cap)?;
+                    if has_context && chunks.len() > 1 && !opts.files_with_matches {
+                        fill_cross_chunk_context(
+                            arc,
+                            idx,
+                            chunk,
+                            before_ctx,
+                            after_ctx,
+                            total_lines,
+                            &mut cm,
+                        )?;
+                    }
+                    Ok(cm)
+                })
+                .collect();
+            let mut combined = Vec::new();
+            for r in chunk_res {
+                for m in r? {
+                    if combined.len() >= probe_cap {
+                        break;
+                    }
+                    combined.push(m);
                 }
-                Ok(cm)
-            })
-            .collect();
-        let mut combined = Vec::new();
-        for r in chunk_res {
-            for m in r? {
-                if combined.len() >= probe_cap {
+                if combined.len() >= probe_cap || (opts.files_with_matches && !combined.is_empty()) {
                     break;
                 }
-                combined.push(m);
             }
-            if combined.len() >= probe_cap || (opts.files_with_matches && !combined.is_empty()) {
-                break;
-            }
+            vec![Ok((entry.path.clone(), combined))]
         }
-        vec![Ok((entry.path.clone(), combined))]
     } else {
         target_indices
             .into_par_iter()
             .map(|idx| {
                 let entry = &arc.entries()[idx];
                 let chunks = arc.entry_chunks(idx)?;
+                if entry.line_count.is_none() && chunks.len() > 1 {
+                    let bytes = arc.read_entry_bytes(idx)?;
+                    let file_matches =
+                        grep_unaligned_bytes(&bytes, &entry.path, &matcher, opts, probe_cap);
+                    return Ok((entry.path.clone(), file_matches));
+                }
                 let total_lines = entry.line_count.unwrap_or_else(|| {
                     chunks
                         .last()

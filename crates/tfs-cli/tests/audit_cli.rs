@@ -1528,6 +1528,760 @@ fn agent_ux_help_json_error_codes_max_bytes_hints_and_verify_diagnostics() {
     let _ = fs::remove_dir_all(&td);
 }
 
+#[test]
+fn resource_flags_jobs_and_mem_budget_across_codecs_pack_and_unpack() {
+    let td = temp_dir("resource_flags");
+    let src_dir = td.join("bundle_src");
+    fs::create_dir_all(src_dir.join("sub")).unwrap();
+
+    // Multi-chunk CSV (~300 KB) + multiple files to exercise both multi-chunk & multi-file parallel paths
+    let mut big_csv = String::from("id,region,latency_ms,status\n");
+    for i in 0..8000 {
+        big_csv.push_str(&format!(
+            "{i},us-east-{},{},{}\n",
+            i % 4,
+            100 + (i % 900),
+            if i % 50 == 0 { 500 } else { 200 }
+        ));
+    }
+    let big_csv_path = td.join("big.csv");
+    fs::write(&big_csv_path, &big_csv).unwrap();
+    fs::write(src_dir.join("a.csv"), &big_csv[..40_000]).unwrap();
+    fs::write(src_dir.join("sub/b.log"), "INFO boot ok\nERROR timeout\n".repeat(400)).unwrap();
+    fs::write(src_dir.join("sub/c.txt"), "hello world\n".repeat(300)).unwrap();
+
+    // 1. Pack & unpack across all built-in codecs with --jobs / --threads and --mem-budget / --max-mem
+    for (codec, level, jobs, mem) in [
+        ("zstd", "3", "2", "16M"),
+        ("zstd", "15", "1", "16MiB"),
+        ("xz", "6", "2", "24M"),
+        ("lz4", "0", "2", "8M"),
+        ("store", "0", "1", "8M"),
+    ] {
+        let arc = td.join(format!("single_{codec}_{level}.tfs"));
+        let mut pack_args = vec![
+            "pack",
+            big_csv_path.to_str().unwrap(),
+            "-o",
+            arc.to_str().unwrap(),
+            "--codec",
+            codec,
+            "--chunk-size-kib",
+            "64",
+            "-j",
+            jobs,
+            "--mem-budget",
+            mem,
+            "--verify",
+        ];
+        if codec == "zstd" || codec == "xz" {
+            pack_args.extend(["--level", level]);
+        }
+        let p_out = Command::new(tfs_bin()).args(&pack_args).output().unwrap();
+        assert!(
+            p_out.status.success(),
+            "pack {codec}/{level} failed: {}",
+            String::from_utf8_lossy(&p_out.stderr)
+        );
+
+        let dest = td.join(format!("out_{codec}_{level}"));
+        let u_out = Command::new(tfs_bin())
+            .args([
+                "unpack",
+                arc.to_str().unwrap(),
+                "-o",
+                dest.to_str().unwrap(),
+                "--threads",
+                jobs,
+                "--max-mem",
+                mem,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            u_out.status.success(),
+            "unpack {codec}/{level} failed: {}",
+            String::from_utf8_lossy(&u_out.stderr)
+        );
+        assert_eq!(fs::read_to_string(dest.join("big.csv")).unwrap(), big_csv);
+    }
+
+    // 2. Multi-file parallel pack & unpack + single-member unpack with resource flags
+    let bundle = td.join("bundle.tfs");
+    let bp = Command::new(tfs_bin())
+        .args([
+            "pack",
+            src_dir.to_str().unwrap(),
+            "-o",
+            bundle.to_str().unwrap(),
+            "-j",
+            "2",
+            "--mem-budget",
+            "16M",
+            "--verify",
+        ])
+        .output()
+        .unwrap();
+    assert!(bp.status.success(), "bundle pack failed: {}", String::from_utf8_lossy(&bp.stderr));
+
+    let bundle_out = td.join("bundle_out");
+    let bu = Command::new(tfs_bin())
+        .args([
+            "unpack",
+            bundle.to_str().unwrap(),
+            "-o",
+            bundle_out.to_str().unwrap(),
+            "-j",
+            "2",
+            "--mem-budget",
+            "16M",
+        ])
+        .output()
+        .unwrap();
+    assert!(bu.status.success(), "bundle unpack failed: {}", String::from_utf8_lossy(&bu.stderr));
+    assert_eq!(fs::read(bundle_out.join("sub/c.txt")).unwrap(), fs::read(src_dir.join("sub/c.txt")).unwrap());
+
+    let single_mem_out = td.join("picked.log");
+    let su = Command::new(tfs_bin())
+        .args([
+            "unpack",
+            &format!("{}:sub/b.log", bundle.display()),
+            "-o",
+            single_mem_out.to_str().unwrap(),
+            "-j",
+            "1",
+            "--mem-budget",
+            "8M",
+        ])
+        .output()
+        .unwrap();
+    assert!(su.status.success(), "member unpack failed: {}", String::from_utf8_lossy(&su.stderr));
+    assert_eq!(fs::read(&single_mem_out).unwrap(), fs::read(src_dir.join("sub/b.log")).unwrap());
+
+    // 3. Invalid --jobs / --mem-budget rejected cleanly with actionable hints
+    for bad_args in [
+        vec!["pack", big_csv_path.to_str().unwrap(), "-o", td.join("bad1.tfs").to_str().unwrap(), "-j", "0"],
+        vec!["pack", big_csv_path.to_str().unwrap(), "-o", td.join("bad2.tfs").to_str().unwrap(), "--mem-budget", "512K"],
+        vec!["pack", big_csv_path.to_str().unwrap(), "-o", td.join("bad3.tfs").to_str().unwrap(), "--mem-budget", "not_a_size"],
+        vec!["unpack", bundle.to_str().unwrap(), "-o", td.join("bad_u").to_str().unwrap(), "-j", "0"],
+        vec!["unpack", bundle.to_str().unwrap(), "-o", td.join("bad_u").to_str().unwrap(), "--mem-budget", "0"],
+    ] {
+        let out = Command::new(tfs_bin()).args(&bad_args).output().unwrap();
+        assert!(!out.status.success(), "expected failure for {bad_args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("Hint:"), "expected Hint line for {bad_args:?}, got: {err}");
+    }
+
+    // 4. xz level 9 archive unpacked with tight 1M mem-budget hits decoder memlimit with helpful hint
+    let xz9_arc = td.join("xz9.tfs");
+    let p_xz9 = Command::new(tfs_bin())
+        .args([
+            "pack",
+            big_csv_path.to_str().unwrap(),
+            "-o",
+            xz9_arc.to_str().unwrap(),
+            "--codec",
+            "xz",
+            "--level",
+            "9",
+        ])
+        .output()
+        .unwrap();
+    assert!(p_xz9.status.success());
+    let u_tight = Command::new(tfs_bin())
+        .args([
+            "unpack",
+            xz9_arc.to_str().unwrap(),
+            "-o",
+            td.join("xz9_tight_out").to_str().unwrap(),
+            "--mem-budget",
+            "1M",
+        ])
+        .output()
+        .unwrap();
+    assert!(!u_tight.status.success(), "expected xz-9 unpack under 1M mem-budget to fail");
+    let tight_err = String::from_utf8_lossy(&u_tight.stderr);
+    assert!(tight_err.contains("Error [E_CODEC]:"), "expected E_CODEC: {tight_err}");
+    assert!(
+        tight_err.contains("--mem-budget"),
+        "expected --mem-budget hint: {tight_err}"
+    );
+
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn cli_messages_redesign_and_help_python() {
+    let td = temp_dir("cli_msg_py");
+
+    // 1. `tfs help python`, alias `py`, JSON schema, and top-level / subcommand discovery cues
+    let hp = Command::new(tfs_bin()).args(["help", "python"]).output().unwrap();
+    assert!(hp.status.success());
+    let hp_txt = String::from_utf8(hp.stdout).unwrap();
+    assert!(hp_txt.contains("TOPIC: python"));
+    assert!(hp_txt.contains("arc.read_columns"));
+    assert!(hp_txt.contains("tfs.open"));
+
+    let hpy_alias = Command::new(tfs_bin()).args(["help", "py", "--json"]).output().unwrap();
+    assert!(hpy_alias.status.success());
+    let hpy_j: serde_json::Value = serde_json::from_slice(&hpy_alias.stdout).unwrap();
+    assert_eq!(hpy_j["topic"], "python");
+    assert!(hpy_j["content"].as_str().unwrap().contains("import tfs"));
+
+    let hj = Command::new(tfs_bin()).args(["help", "--json"]).output().unwrap();
+    assert!(hj.status.success());
+    let schema: serde_json::Value = serde_json::from_slice(&hj.stdout).unwrap();
+    assert!(schema["help_topics"].as_array().unwrap().iter().any(|v| v == "python"));
+    assert_eq!(schema["python_api"]["guide"], "tfs help python");
+
+    for args in [vec!["--help"], vec!["schema", "--help"], vec!["query", "--help"]] {
+        let out = Command::new(tfs_bin()).args(&args).output().unwrap();
+        assert!(out.status.success());
+        let txt = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            txt.contains("tfs help python"),
+            "expected 'tfs help python' cue in {args:?}:\n{txt}"
+        );
+    }
+
+    // 2. Enriched `tfs codecs`
+    let codecs_out = Command::new(tfs_bin()).args(["codecs"]).output().unwrap();
+    assert!(codecs_out.status.success());
+    let codecs_txt = String::from_utf8(codecs_out.stdout).unwrap();
+    assert!(codecs_txt.contains("levels=-131072..=22") && codecs_txt.contains("levels=0..=9"));
+
+    // 3. Helpful member-missing suggestions & multi-entry addressing hint (NOT `tfs verify`)
+    let dir = td.join("proj");
+    fs::create_dir_all(dir.join("data")).unwrap();
+    fs::write(dir.join("data/metrics.csv"), "id,score\n1,95\n2,80\n").unwrap();
+    fs::write(dir.join("notes.txt"), "hello\n").unwrap();
+    let bundle = td.join("proj.tfs");
+    assert!(Command::new(tfs_bin())
+        .args(["pack", dir.to_str().unwrap(), "-o", bundle.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+
+    let no_mem = Command::new(tfs_bin()).args(["cat", bundle.to_str().unwrap()]).output().unwrap();
+    assert!(!no_mem.status.success());
+    let nm_err = String::from_utf8(no_mem.stderr).unwrap();
+    assert!(nm_err.contains("data/metrics.csv"), "expected sample member paths: {nm_err}");
+    assert!(nm_err.contains("tfs ls"), "expected tfs ls hint (not tfs verify): {nm_err}");
+
+    let typo_mem = Command::new(tfs_bin())
+        .args(["cat", &format!("{}:metrics.csv", bundle.display())])
+        .output()
+        .unwrap();
+    assert!(!typo_mem.status.success());
+    let tm_err = String::from_utf8(typo_mem.stderr).unwrap();
+    assert!(
+        tm_err.contains("did you mean: data/metrics.csv"),
+        "expected basename suggestion: {tm_err}"
+    );
+
+    // 4. Raw CSV passed directly to `tfs schema` explains it is not a .tfs archive
+    let raw_csv = dir.join("data/metrics.csv");
+    let raw_err_out = Command::new(tfs_bin()).args(["schema", raw_csv.to_str().unwrap()]).output().unwrap();
+    assert!(!raw_err_out.status.success());
+    let raw_err = String::from_utf8(raw_err_out.stderr).unwrap();
+    assert!(raw_err.contains("tfs pack"), "expected hint to pack raw file first: {raw_err}");
+
+    // 5. Invalid codec level gives level range hint
+    let bad_lvl = Command::new(tfs_bin())
+        .args(["pack", raw_csv.to_str().unwrap(), "-o", td.join("bad_lvl.tfs").to_str().unwrap(), "--codec", "xz", "--level", "99"])
+        .output()
+        .unwrap();
+    assert!(!bad_lvl.status.success());
+    let bl_err = String::from_utf8(bad_lvl.stderr).unwrap();
+    assert!(bl_err.contains("0..=9"), "expected xz level range hint: {bl_err}");
+
+    // 6. Unknown `--select` column in `tfs query` warns with available columns
+    let q_warn = Command::new(tfs_bin())
+        .args(["query", &format!("{}:data/metrics.csv", bundle.display()), "-s", "typo_col"])
+        .output()
+        .unwrap();
+    assert!(q_warn.status.success());
+    let qw_err = String::from_utf8(q_warn.stderr).unwrap();
+    assert!(
+        qw_err.contains("typo_col") && qw_err.contains("available: id, score"),
+        "expected unknown column warning: {qw_err}"
+    );
+
+    // 7. Unpack with unmatched glob warns on stderr; pack empty dir warns on stderr
+    let u_zero = Command::new(tfs_bin())
+        .args(["unpack", bundle.to_str().unwrap(), "-g", "*.doesnotexist", "-o", td.join("u0").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(u_zero.status.success());
+    let uz_err = String::from_utf8(u_zero.stderr).unwrap();
+    assert!(uz_err.contains("0 entries matched glob"), "expected zero-match glob notice: {uz_err}");
+
+    let empty_dir = td.join("empty_dir");
+    fs::create_dir_all(&empty_dir).unwrap();
+    let p_zero = Command::new(tfs_bin())
+        .args(["pack", empty_dir.to_str().unwrap(), "-o", td.join("empty.tfs").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(p_zero.status.success());
+    let pz_err = String::from_utf8(p_zero.stderr).unwrap();
+    assert!(pz_err.contains("0 regular files packed"), "expected empty-dir pack warning: {pz_err}");
+
+    let _ = fs::remove_dir_all(&td);
+}
+
+// ============================================================================
+// ROUND 2 ADVERSARIAL AUDIT REGRESSIONS (C1, H1-H3, M1-M9)
+// ============================================================================
+
+#[test]
+fn r2_c1_corrupt_multichunk_unpack_force_preserves_existing_file() {
+    let td = temp_dir("r2_c1");
+    let src = td.join("big.txt");
+    let arc = td.join("big.tfs");
+    let dest = td.join("dest");
+    fs::create_dir_all(&dest).unwrap();
+
+    // Create 8-chunk file (~512 KB with 64 KiB chunks)
+    let mut content = String::new();
+    for i in 0..12_000 {
+        content.push_str(&format!("line {i:06} payload abcdefghijklmnopqrstuvwxyz 0123456789\n"));
+    }
+    fs::write(&src, &content).unwrap();
+
+    let st = Command::new(tfs_bin())
+        .args([
+            "pack",
+            src.to_str().unwrap(),
+            "-o",
+            arc.to_str().unwrap(),
+            "--chunk-size-kib",
+            "64",
+            "--transform",
+            "raw",
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    // Corrupt block 3 inside the archive
+    let reg = std::sync::Arc::new(tfs_core::CodecRegistry::with_builtins());
+    let opened = tfs_core::Archive::open(&arc, reg).unwrap();
+    assert!(opened.catalog().blocks.len() >= 5, "need multi-chunk archive");
+    let blk3 = &opened.catalog().blocks[3];
+    let corrupt_off = (blk3.offset + blk3.comp_len / 2) as usize;
+    drop(opened);
+
+    let mut raw = fs::read(&arc).unwrap();
+    raw[corrupt_off] ^= 0xFF;
+    fs::write(&arc, &raw).unwrap();
+
+    // Pre-existing precious target file
+    let target = dest.join("big.txt");
+    fs::write(&target, b"PRECIOUS ORIGINAL CONTENT\n").unwrap();
+
+    let out = Command::new(tfs_bin())
+        .args(["unpack", arc.to_str().unwrap(), "-o", dest.to_str().unwrap(), "--force"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "corrupt unpack should fail");
+    assert_eq!(
+        fs::read(&target).unwrap(),
+        b"PRECIOUS ORIGINAL CONTENT\n",
+        "corrupted multi-chunk unpack --force destroyed existing target file!"
+    );
+    // Ensure no leftover tempfiles in dest
+    let entries: Vec<_> = fs::read_dir(&dest)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["big.txt"], "leftover temp files in dest: {entries:?}");
+
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn r2_h1_excessive_jobs_rejected_without_hang() {
+    let td = temp_dir("r2_h1");
+    let src = td.join("a.txt");
+    let arc = td.join("a.tfs");
+    fs::write(&src, b"hello world\n".repeat(100)).unwrap();
+
+    // Must fail quickly without hanging trying to spawn 100,000 OS threads
+    assert_clean_error(
+        &["pack", src.to_str().unwrap(), "-o", arc.to_str().unwrap(), "--jobs", "100000"],
+        Duration::from_secs(3),
+    );
+
+    // Pack valid multi-file archive, then test unpack --jobs 100000
+    let d = td.join("dir");
+    fs::create_dir_all(&d).unwrap();
+    fs::write(d.join("1.txt"), b"one\n").unwrap();
+    fs::write(d.join("2.txt"), b"two\n").unwrap();
+    assert!(Command::new(tfs_bin())
+        .args(["pack", d.to_str().unwrap(), "-o", arc.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+
+    assert_clean_error(
+        &[
+            "unpack",
+            arc.to_str().unwrap(),
+            "-o",
+            td.join("out").to_str().unwrap(),
+            "--jobs",
+            "100000",
+        ],
+        Duration::from_secs(3),
+    );
+
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn r2_h2_long_no_newline_file_preserves_line_invariants_and_mem_budget() {
+    let td = temp_dir("r2_h2");
+    let src = td.join("nonl.txt");
+    let arc = td.join("nonl.tfs");
+    let total_len = 5 * 1024 * 1024usize;
+    fs::write(&src, vec![b'a'; total_len]).unwrap();
+
+    let p = Command::new(tfs_bin())
+        .args([
+            "pack",
+            src.to_str().unwrap(),
+            "-o",
+            arc.to_str().unwrap(),
+            "--chunk-size-kib",
+            "1024",
+            "--mem-budget",
+            "4M",
+            "--verify",
+        ])
+        .output()
+        .unwrap();
+    assert!(p.status.success(), "pack failed: {}", String::from_utf8_lossy(&p.stderr));
+
+    // 1. No chunk may exceed the 4M memory budget!
+    let reg = std::sync::Arc::new(tfs_core::CodecRegistry::with_builtins());
+    let opened = tfs_core::Archive::open(&arc, reg).unwrap();
+    let max_chunk_raw = opened.entries()[0]
+        .chunks
+        .iter()
+        .map(|c| c.raw_len)
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_chunk_raw < 4 * 1024 * 1024,
+        "chunk raw_len ({max_chunk_raw} B) exceeded 4M --mem-budget!"
+    );
+
+    // 2. Logical line invariants: file has 1 line of `total_len` bytes
+    let head = Command::new(tfs_bin())
+        .args(["head", "-n", "1", arc.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(head.status.success());
+    assert_eq!(
+        head.stdout.len(),
+        total_len + 1, // + '\n' printed by head
+        "head -n 1 truncated single no-newline line! got {} B",
+        head.stdout.len()
+    );
+
+    let slice = Command::new(tfs_bin())
+        .args(["slice", "-L", "1:5", arc.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(slice.status.success());
+    let sv: serde_json::Value = serde_json::from_slice(&slice.stdout).unwrap();
+    assert_eq!(
+        sv["lines"].as_array().unwrap().len(),
+        1,
+        "slice fabricated extra lines on no-newline file!"
+    );
+
+    let grep = Command::new(tfs_bin())
+        .args(["grep", "-F", "aaa", "-c", arc.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(grep.status.success());
+    assert_eq!(
+        String::from_utf8(grep.stdout).unwrap().trim(),
+        "1",
+        "grep fabricated extra matching lines on 1-line file!"
+    );
+
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn r2_h3_zstd_mem_budget_does_not_inflate_window_and_enforces_decoder_limit() {
+    let td = temp_dir("r2_h3");
+    // 12 MiB file = 4 MiB pseudo-random block repeated 3x (matches 4 MiB apart, > zstd level 3 default 2 MiB window)
+    let mut unit = vec![0u8; 4 * 1024 * 1024];
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    for b in &mut unit {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *b = (x & 0xFF) as u8;
+    }
+    let mut big = Vec::with_capacity(12 * 1024 * 1024);
+    big.extend_from_slice(&unit);
+    big.extend_from_slice(&unit);
+    big.extend_from_slice(&unit);
+    let src = td.join("periodic.bin");
+    fs::write(&src, &big).unwrap();
+
+    let arc_default = td.join("default.tfs");
+    let arc_big_budget = td.join("big_budget.tfs");
+    assert!(Command::new(tfs_bin())
+        .args([
+            "pack",
+            src.to_str().unwrap(),
+            "-o",
+            arc_default.to_str().unwrap(),
+            "--codec",
+            "zstd",
+            "--level",
+            "3",
+            "--transform",
+            "raw",
+            "--chunk-size-kib",
+            "16384",
+            "-j",
+            "1",
+        ])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new(tfs_bin())
+        .args([
+            "pack",
+            src.to_str().unwrap(),
+            "-o",
+            arc_big_budget.to_str().unwrap(),
+            "--codec",
+            "zstd",
+            "--level",
+            "3",
+            "--transform",
+            "raw",
+            "--chunk-size-kib",
+            "16384",
+            "-j",
+            "1",
+            "--mem-budget",
+            "2G",
+        ])
+        .status()
+        .unwrap()
+        .success());
+
+    let sz_def = fs::metadata(&arc_default).unwrap().len();
+    let sz_big = fs::metadata(&arc_big_budget).unwrap().len();
+    assert!(
+        sz_big.abs_diff(sz_def) < 256 * 1024,
+        "--mem-budget 2G silently inflated zstd level-3 window! default={sz_def} B vs budget_2G={sz_big} B"
+    );
+
+    // Pack a genuine high-window (8 MiB, zstd level 19 on 12 MiB input) archive and verify
+    // `unpack --mem-budget 1M` rejects it via zstd window_log_max!
+    let big_arc = td.join("wlog_l19.tfs");
+    assert!(Command::new(tfs_bin())
+        .args([
+            "pack",
+            src.to_str().unwrap(),
+            "-o",
+            big_arc.to_str().unwrap(),
+            "--codec",
+            "zstd",
+            "--level",
+            "19",
+            "--transform",
+            "raw",
+            "--chunk-size-kib",
+            "16384",
+            "-j",
+            "1",
+        ])
+        .status()
+        .unwrap()
+        .success());
+
+    let u = Command::new(tfs_bin())
+        .args([
+            "unpack",
+            big_arc.to_str().unwrap(),
+            "-o",
+            td.join("u_out").to_str().unwrap(),
+            "--no-verify",
+            "--mem-budget",
+            "1M",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !u.status.success(),
+        "zstd unpack --mem-budget 1M failed to enforce window_log_max on level-19 8 MiB window block!"
+    );
+    let err = String::from_utf8_lossy(&u.stderr);
+    assert!(err.contains("Error [E_CODEC]:"), "expected E_CODEC, got: {err}");
+
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn r2_m1_m6_m7_byte_size_overflow_error_codes_and_no_duplicate_errors() {
+    let td = temp_dir("r2_m1_m6_m7");
+    let src = td.join("a.txt");
+    fs::write(&src, b"hello\n").unwrap();
+
+    // M1: fractional >= 2^64 must NOT saturate to u64::MAX
+    for spec in ["16777216.0T", "18446744073709551616.0"] {
+        let out = Command::new(tfs_bin())
+            .args([
+                "pack",
+                src.to_str().unwrap(),
+                "-o",
+                td.join("o.tfs").to_str().unwrap(),
+                "--mem-budget",
+                spec,
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "fractional overflow '{spec}' should fail!");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("Error [E_INVALID_ARGS]:"),
+            "expected E_INVALID_ARGS for '{spec}', got: {err}"
+        );
+    }
+
+    // M7: invalid --mem-budget syntax must produce E_INVALID_ARGS (NOT E_FORMAT)
+    for spec in ["0", "-10M", "badunit"] {
+        let out = Command::new(tfs_bin())
+            .args([
+                "pack",
+                src.to_str().unwrap(),
+                "-o",
+                td.join("o.tfs").to_str().unwrap(),
+                &format!("--mem-budget={spec}"),
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("Error [E_INVALID_ARGS]:"),
+            "expected E_INVALID_ARGS for --mem-budget={spec}, got: {err}"
+        );
+    }
+
+    // M6: I/O error message must NOT duplicate path/os-error twice
+    let missing = td.join("definitely_missing_r2.tfs");
+    let miss_out = Command::new(tfs_bin())
+        .args(["info", missing.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!miss_out.status.success());
+    let miss_err = String::from_utf8(miss_out.stderr).unwrap();
+    let count = miss_err.matches("definitely_missing_r2.tfs").count();
+    assert_eq!(count, 1, "I/O error message duplicated path {count} times:\n{miss_err}");
+
+    // M6: verify integrity error must NOT double-prefix "integrity check failed:"
+    let arc = td.join("a.tfs");
+    assert!(Command::new(tfs_bin())
+        .args(["pack", src.to_str().unwrap(), "-o", arc.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+    let mut raw = fs::read(&arc).unwrap();
+    raw[18] ^= 0xFF;
+    fs::write(&arc, &raw).unwrap();
+    let ver_out = Command::new(tfs_bin())
+        .args(["verify", arc.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!ver_out.status.success());
+    let ver_err = String::from_utf8(ver_out.stderr).unwrap();
+    assert!(
+        !ver_err.contains("integrity check failed: integrity check failed"),
+        "verify double-prefixed integrity error:\n{ver_err}"
+    );
+    // L1: verify hint must NOT tell the user to run `tfs verify <archive>` again
+    assert!(
+        !ver_err.contains("Hint: run 'tfs verify <archive>'"),
+        "verify printed self-referential hint:\n{ver_err}"
+    );
+
+    // L2: case-insensitive `tfs help PYTHON` & `tfs help QUERY`
+    let hp_upper = Command::new(tfs_bin()).args(["help", "PYTHON"]).output().unwrap();
+    assert!(hp_upper.status.success());
+    assert!(String::from_utf8(hp_upper.stdout).unwrap().contains("TOPIC: python"));
+
+    // L4: `help --json` includes flag aliases (`--threads`, `--max-mem`) and `verify` accepts `-j` & `--mem-budget`
+    let hj = Command::new(tfs_bin()).args(["help", "pack", "--json"]).output().unwrap();
+    assert!(hj.status.success());
+    let pack_j: serde_json::Value = serde_json::from_slice(&hj.stdout).unwrap();
+    let has_threads_alias = pack_j["args"].as_array().unwrap().iter().any(|a| {
+        a.get("aliases")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| arr.iter().any(|x| x == "--threads"))
+    });
+    assert!(has_threads_alias, "expected --threads alias in help pack --json: {pack_j}");
+
+    let good_arc = td.join("good.tfs");
+    let csv_f = td.join("data.csv");
+    fs::write(&csv_f, "a,b\n1,2\n3,4\n").unwrap();
+    assert!(Command::new(tfs_bin())
+        .args(["pack", csv_f.to_str().unwrap(), "-o", good_arc.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+    let v_lim = Command::new(tfs_bin())
+        .args(["verify", good_arc.to_str().unwrap(), "-j", "2", "--mem-budget", "16M"])
+        .output()
+        .unwrap();
+    assert!(v_lim.status.success(), "verify -j --mem-budget failed: {}", String::from_utf8_lossy(&v_lim.stderr));
+
+    // L3: `query` with invalid `--where` must NOT emit unknown-column warning first
+    let q_bad_w = Command::new(tfs_bin())
+        .args(["query", good_arc.to_str().unwrap(), "-s", "bogus", "-w", "a =="])
+        .output()
+        .unwrap();
+    assert!(!q_bad_w.status.success());
+    let qbw_err = String::from_utf8(q_bad_w.stderr).unwrap();
+    assert!(
+        !qbw_err.contains("selected column(s)"),
+        "spurious unknown-column warning emitted before invalid --where error:\n{qbw_err}"
+    );
+
+    // L5: unmatched glob on unpack must NOT create an empty destination directory
+    let zero_dir = td.join("should_not_exist");
+    let u_zero = Command::new(tfs_bin())
+        .args(["unpack", good_arc.to_str().unwrap(), "-g", "*.nope", "-o", zero_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(u_zero.status.success());
+    assert!(!zero_dir.exists(), "unmatched glob unpack created empty destination directory!");
+
+    // L6: tiny `--max-bytes 15 --json` emits stderr truncation notice
+    let tiny_j = Command::new(tfs_bin())
+        .args(["--max-bytes", "15", "--json", "info", good_arc.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(tiny_j.status.success());
+    let tj_err = String::from_utf8(tiny_j.stderr).unwrap();
+    assert!(
+        tj_err.contains("json stdout truncated"),
+        "expected stderr truncation notice for tiny --max-bytes --json, got: {tj_err:?}"
+    );
+
+    let _ = fs::remove_dir_all(&td);
+}
+
 // Keep BTreeMap import used cleanly if needed
 #[allow(dead_code)]
 fn _dummy(_m: BTreeMap<String, String>) {}

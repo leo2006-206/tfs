@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -9,7 +10,10 @@ use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
-use crate::codec::{ByteCodec, CodecOptions, CodecRegistry};
+use crate::codec::{
+    validate_jobs, ByteCodec, CodecOptions, CodecRegistry, CodecResourceLimits,
+    MIN_MEM_BUDGET_BYTES,
+};
 use crate::container::format::*;
 use crate::error::{Result, TfsError};
 use crate::sniff::{sniff_content, DetectedKind};
@@ -30,6 +34,10 @@ pub struct PackOptions {
     pub large_chunk_size: usize,
     pub enable_dict: bool,
     pub verify_after_write: bool,
+    /// Maximum worker threads (`None` = auto-detect available CPU cores).
+    pub jobs: Option<usize>,
+    /// Soft total memory budget in bytes (`None` = default bounded streaming).
+    pub mem_budget_bytes: Option<u64>,
 }
 
 impl Default for PackOptions {
@@ -45,6 +53,8 @@ impl Default for PackOptions {
             large_chunk_size: 4 * 1024 * 1024,
             enable_dict: true,
             verify_after_write: false,
+            jobs: None,
+            mem_budget_bytes: None,
         }
     }
 }
@@ -110,7 +120,6 @@ struct PendingSlice {
 struct SolidBlockJob {
     slices: Vec<PendingSlice>,
     raw_data: Vec<u8>,
-    dict_id: Option<u32>,
 }
 
 struct LargeChunkJob {
@@ -433,7 +442,12 @@ fn collect_inputs(
     }
 
     for input in inputs {
-        let meta = fs::metadata(input)?;
+        let meta = fs::metadata(input).map_err(|e| {
+            TfsError::Io(std::io::Error::new(
+                e.kind(),
+                format!("{}: {e}", input.display()),
+            ))
+        })?;
         if meta.is_file() {
             let name = input
                 .file_name()
@@ -625,15 +639,89 @@ fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PackResourcePlan {
+    effective_jobs: usize,
+    effective_chunk_size: usize,
+    effective_solid_block_size: usize,
+    max_in_flight_chunks: usize,
+    max_cached_small_bytes: usize,
+    codec_limits: CodecResourceLimits,
+}
+
+impl PackResourcePlan {
+    fn build(codec: &dyn ByteCodec, opts: &PackOptions) -> Result<Self> {
+        validate_jobs(opts.jobs)?;
+        if let Some(budget) = opts.mem_budget_bytes {
+            if budget < MIN_MEM_BUDGET_BYTES {
+                return Err(TfsError::InvalidFormat(format!(
+                    "mem_budget ({budget} B) is too small; minimum is 1 MiB ({MIN_MEM_BUDGET_BYTES} B)"
+                )));
+            }
+        }
+
+        let avail_cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let req_jobs = opts.jobs.unwrap_or(avail_cores).max(1);
+
+        let Some(budget) = opts.mem_budget_bytes else {
+            return Ok(Self {
+                effective_jobs: req_jobs,
+                effective_chunk_size: opts.large_chunk_size.max(64 * 1024),
+                effective_solid_block_size: opts.solid_block_size.max(64 * 1024),
+                max_in_flight_chunks: (req_jobs.saturating_mul(2)).clamp(1, 32),
+                max_cached_small_bytes: 64 * 1024 * 1024,
+                codec_limits: CodecResourceLimits::default(),
+            });
+        };
+
+        let reserve = (budget / 5).min(8 * 1024 * 1024);
+        let usable = budget.saturating_sub(reserve).max(MIN_MEM_BUDGET_BYTES);
+        let max_unit = usize::try_from(usable / 4)
+            .unwrap_or(usize::MAX)
+            .max(64 * 1024);
+        let effective_chunk_size = opts.large_chunk_size.min(max_unit).max(64 * 1024);
+        let effective_solid_block_size = opts.solid_block_size.min(max_unit).max(64 * 1024);
+
+        let min_codec_mem = codec.min_compress_mem_bytes(&opts.codec_opts);
+        let per_worker_min = (effective_chunk_size as u64)
+            .saturating_mul(3)
+            .saturating_add(min_codec_mem);
+        let max_workers_by_mem = (usable / per_worker_min.max(1)).max(1) as usize;
+        let effective_jobs = req_jobs.min(max_workers_by_mem).max(1);
+
+        let per_worker_budget = usable / (effective_jobs as u64);
+        let codec_max_mem = per_worker_budget
+            .saturating_sub((effective_chunk_size as u64).saturating_mul(2))
+            .max(MIN_MEM_BUDGET_BYTES);
+        let max_cached_small_bytes = usize::try_from(usable / 4)
+            .unwrap_or(32 * 1024 * 1024)
+            .min(32 * 1024 * 1024);
+
+        Ok(Self {
+            effective_jobs,
+            effective_chunk_size,
+            effective_solid_block_size,
+            max_in_flight_chunks: effective_jobs.max(1),
+            max_cached_small_bytes,
+            codec_limits: CodecResourceLimits {
+                max_mem_bytes: Some(codec_max_mem),
+            },
+        })
+    }
+}
+
 fn compress_with_store_fallback(
     codec: &dyn ByteCodec,
     raw: &[u8],
     dict: Option<(u32, &[u8])>,
     opts: &CodecOptions,
+    limits: CodecResourceLimits,
 ) -> Result<CompressedBlockPayload> {
     let comp = match dict {
-        Some((_, d)) => codec.compress_with_dict(raw, d, opts)?,
-        None => codec.compress(raw, opts)?,
+        Some((_, d)) => codec.compress_with_dict_and_limits(raw, d, opts, limits)?,
+        None => codec.compress_with_limits(raw, opts, limits)?,
     };
     let (final_data, final_codec_id, final_opts, final_dict) = if comp.len() < raw.len() {
         (
@@ -666,8 +754,10 @@ fn process_large_chunk(
     job: LargeChunkJob,
     codec: &dyn ByteCodec,
     opts: &PackOptions,
+    limits: CodecResourceLimits,
 ) -> Result<FinishedLargeChunk> {
-    let raw_blk = compress_with_store_fallback(codec, &job.raw_data, None, &opts.codec_opts)?;
+    let raw_blk =
+        compress_with_store_fallback(codec, &job.raw_data, None, &opts.codec_opts, limits)?;
     let raw_comp_len = raw_blk.comp_data.len();
 
     let known_hdr_ref = job
@@ -701,7 +791,13 @@ fn process_large_chunk(
             for (role, sbytes) in tr.streams {
                 if allow_split_blocks && sbytes.len() >= INDEPENDENT_STREAM_MIN_BYTES {
                     let b_idx = blocks.len();
-                    let blk = compress_with_store_fallback(codec, &sbytes, None, &opts.codec_opts)?;
+                    let blk = compress_with_store_fallback(
+                        codec,
+                        &sbytes,
+                        None,
+                        &opts.codec_opts,
+                        limits,
+                    )?;
                     stream_refs.push((role, b_idx, 0, sbytes.len() as u64));
                     blocks.push(blk);
                 } else {
@@ -714,7 +810,13 @@ fn process_large_chunk(
 
             if !small_pending.is_empty() {
                 let b_idx = blocks.len();
-                let blk = compress_with_store_fallback(codec, &small_buf, None, &opts.codec_opts)?;
+                let blk = compress_with_store_fallback(
+                    codec,
+                    &small_buf,
+                    None,
+                    &opts.codec_opts,
+                    limits,
+                )?;
                 blocks.push(blk);
                 for (role, off, len) in small_pending {
                     stream_refs.push((role, b_idx, off, len));
@@ -760,6 +862,460 @@ fn process_large_chunk(
     })
 }
 
+fn write_solid_block_to_writer<W: Write>(
+    w: &mut W,
+    offset: &mut u64,
+    block_descs: &mut Vec<BlockDesc>,
+    entry_chunks: &mut [Vec<ChunkDesc>],
+    item: FinishedSolidBlock,
+) -> Result<()> {
+    let block_id = block_descs.len() as u32;
+    let comp_len = item.block.comp_data.len() as u64;
+    w.write_all(&item.block.comp_data)?;
+    block_descs.push(BlockDesc {
+        block_id,
+        offset: *offset,
+        comp_len,
+        raw_len: item.block.raw_len,
+        codec_id: item.block.codec_id,
+        codec_opts: item.block.codec_opts,
+        dict_id: item.block.dict_id,
+        crc32: item.block.crc32,
+    });
+    *offset += comp_len;
+
+    for s in item.slices {
+        entry_chunks[s.entry_idx].push(ChunkDesc {
+            raw_offset: s.raw_offset,
+            raw_len: s.raw_len,
+            line_start: s.line_start,
+            line_count: s.line_count,
+            transform: TransformKind::Raw,
+            transform_meta: None,
+            streams: vec![StreamRef {
+                role: "raw".to_string(),
+                block_id,
+                offset_in_block: s.offset_in_block,
+                len: s.raw_len,
+            }],
+            seek_table: None,
+            zone_maps: None,
+        });
+    }
+    Ok(())
+}
+
+fn write_large_chunk_to_writer<W: Write>(
+    w: &mut W,
+    offset: &mut u64,
+    block_descs: &mut Vec<BlockDesc>,
+    entry_chunks: &mut [Vec<ChunkDesc>],
+    item: FinishedLargeChunk,
+) -> Result<()> {
+    let base_block_id = block_descs.len() as u32;
+    for blk in item.blocks {
+        let block_id = block_descs.len() as u32;
+        let comp_len = blk.comp_data.len() as u64;
+        w.write_all(&blk.comp_data)?;
+        block_descs.push(BlockDesc {
+            block_id,
+            offset: *offset,
+            comp_len,
+            raw_len: blk.raw_len,
+            codec_id: blk.codec_id,
+            codec_opts: blk.codec_opts,
+            dict_id: blk.dict_id,
+            crc32: blk.crc32,
+        });
+        *offset += comp_len;
+    }
+
+    let streams = item
+        .stream_refs
+        .into_iter()
+        .map(|(role, local_idx, off, len)| StreamRef {
+            role,
+            block_id: base_block_id + local_idx as u32,
+            offset_in_block: off,
+            len,
+        })
+        .collect();
+
+    entry_chunks[item.entry_idx].push(ChunkDesc {
+        raw_offset: item.raw_offset,
+        raw_len: item.raw_len,
+        line_start: item.line_start,
+        line_count: item.line_count,
+        transform: item.transform,
+        transform_meta: item.transform_meta,
+        streams,
+        seek_table: None,
+        zone_maps: None,
+    });
+    Ok(())
+}
+
+fn scan_item_streaming(
+    mut item: InputItem,
+    cache_limit: usize,
+    max_cached_small_bytes: usize,
+    cached_total: &AtomicUsize,
+) -> Result<(InputItem, [u8; 32], DetectedKind, Option<u64>, Option<Vec<u8>>)> {
+    match &item.source {
+        EntrySource::Memory(data) => {
+            item.raw_size = data.len() as u64;
+            let mut hasher = Sha256::new();
+            hasher.update(data);
+            let sha256: [u8; 32] = hasher.finalize().into();
+            let kind = sniff_content(data, Some(&item.archive_path));
+            let line_count = if kind.is_text() {
+                Some(count_logical_lines(data))
+            } else {
+                None
+            };
+            Ok((item, sha256, kind, line_count, None))
+        }
+        EntrySource::File(p) => {
+            let can_cache = item.raw_size <= cache_limit as u64
+                && cached_total.load(Ordering::Relaxed).saturating_add(item.raw_size as usize)
+                    <= max_cached_small_bytes;
+            if can_cache {
+                let data = fs::read(p)?;
+                item.raw_size = data.len() as u64;
+                let mut hasher = Sha256::new();
+                hasher.update(&data);
+                let sha256: [u8; 32] = hasher.finalize().into();
+                let kind = sniff_content(&data, Some(&item.archive_path));
+                let line_count = if kind.is_text() {
+                    Some(count_logical_lines(&data))
+                } else {
+                    None
+                };
+                let cached = if data.len() <= cache_limit {
+                    let prev = cached_total.fetch_add(data.len(), Ordering::Relaxed);
+                    if prev.saturating_add(data.len()) <= max_cached_small_bytes {
+                        Some(data)
+                    } else {
+                        cached_total.fetch_sub(data.len(), Ordering::Relaxed);
+                        None
+                    }
+                } else {
+                    None
+                };
+                Ok((item, sha256, kind, line_count, cached))
+            } else {
+                // Streaming O(64 KiB) scan for large files or when small-file cache is full
+                let mut f = File::open(p)?;
+                let mut buf = [0u8; 64 * 1024];
+                let mut sample = Vec::with_capacity(64 * 1024);
+                let mut hasher = Sha256::new();
+                let mut total_len = 0u64;
+                let mut newlines = 0u64;
+                let mut last_byte: Option<u8> = None;
+                loop {
+                    let n = f.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    let chunk = &buf[..n];
+                    hasher.update(chunk);
+                    total_len += n as u64;
+                    newlines += memchr::memchr_iter(b'\n', chunk).count() as u64;
+                    last_byte = Some(chunk[n - 1]);
+                    if sample.len() < 64 * 1024 {
+                        let need = (64 * 1024 - sample.len()).min(n);
+                        sample.extend_from_slice(&chunk[..need]);
+                    }
+                }
+                item.raw_size = total_len;
+                let sha256: [u8; 32] = hasher.finalize().into();
+                let kind = sniff_content(&sample, Some(&item.archive_path));
+                let line_count = if kind.is_text() {
+                    let lc = if total_len == 0 {
+                        0
+                    } else if last_byte == Some(b'\n') {
+                        newlines
+                    } else {
+                        newlines + 1
+                    };
+                    Some(lc)
+                } else {
+                    None
+                };
+                Ok((item, sha256, kind, line_count, None))
+            }
+        }
+    }
+}
+
+fn read_prefix_sample(entry: &PreparedEntry, max_len: usize) -> Option<Vec<u8>> {
+    if let Some(ref b) = entry.cached_bytes {
+        return Some(b[..b.len().min(max_len)].to_vec());
+    }
+    match &entry.source {
+        EntrySource::Memory(b) => Some(b[..b.len().min(max_len)].to_vec()),
+        EntrySource::File(p) => {
+            let mut f = File::open(p).ok()?;
+            let want = usize::try_from(entry.raw_size)
+                .unwrap_or(max_len)
+                .min(max_len);
+            let mut buf = vec![0u8; want];
+            let mut filled = 0usize;
+            while filled < buf.len() {
+                let n = f.read(&mut buf[filled..]).ok()?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            buf.truncate(filled);
+            Some(buf)
+        }
+    }
+}
+
+/// Stream a single large/standalone entry into line-aligned chunks, compressing in bounded parallel
+/// batches on `pool` and writing compressed blocks immediately to `w` so peak RAM stays bounded.
+#[allow(clippy::too_many_arguments)]
+fn stream_large_entry_and_write<W: Write>(
+    entry_idx: usize,
+    entry: &mut PreparedEntry,
+    pool: &rayon::ThreadPool,
+    codec: &Arc<dyn ByteCodec>,
+    opts: &PackOptions,
+    plan: PackResourcePlan,
+    w: &mut W,
+    offset: &mut u64,
+    block_descs: &mut Vec<BlockDesc>,
+    entry_chunks: &mut [Vec<ChunkDesc>],
+) -> Result<()> {
+    let kind = entry.kind;
+    let is_text = kind.is_text();
+    let target = plan.effective_chunk_size;
+    let tabular_active = opts.transform_policy == TransformPolicy::Tabular
+        || (opts.transform_policy == TransformPolicy::Auto && kind == DetectedKind::Tabular);
+
+    let flush_batch = |batch: &mut Vec<LargeChunkJob>,
+                       w: &mut W,
+                       offset: &mut u64,
+                       block_descs: &mut Vec<BlockDesc>,
+                       entry_chunks: &mut [Vec<ChunkDesc>]|
+     -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let jobs = std::mem::take(batch);
+        let results: Vec<Result<FinishedLargeChunk>> = pool.install(|| {
+            jobs.into_par_iter()
+                .map(|job| process_large_chunk(job, &**codec, opts, plan.codec_limits))
+                .collect()
+        });
+        for res in results {
+            write_large_chunk_to_writer(w, offset, block_descs, entry_chunks, res?)?;
+        }
+        Ok(())
+    };
+
+    // Fast path for in-memory or already-cached buffers
+    let mem_data: Option<Vec<u8>> = if let Some(b) = entry.cached_bytes.take() {
+        Some(b)
+    } else if let EntrySource::Memory(ref b) = entry.source {
+        Some(b.clone())
+    } else {
+        None
+    };
+
+    let max_line_ext = if opts.mem_budget_bytes.is_some() {
+        (target / 2).clamp(64 * 1024, 4 * 1024 * 1024).min(target)
+    } else {
+        target.min(4 * 1024 * 1024)
+    };
+    let mut has_unaligned_chunk = false;
+
+    if let Some(data) = mem_data {
+        let mut multi_chunk_tab_hdr: Option<(u8, Vec<String>)> = None;
+        let mut pos = 0usize;
+        let mut line_cursor = 0u64;
+        let mut chunk_num = 0usize;
+        let mut batch: Vec<LargeChunkJob> = Vec::with_capacity(plan.max_in_flight_chunks);
+
+        while pos < data.len() {
+            let mut end = (pos + target).min(data.len());
+            if is_text && end < data.len() && data[end - 1] != b'\n' {
+                let search_end = (end + max_line_ext).min(data.len());
+                if let Some(nl_rel) = memchr::memchr(b'\n', &data[end..search_end]) {
+                    end = end + nl_rel + 1;
+                } else {
+                    end = search_end;
+                }
+            }
+            let slice = &data[pos..end];
+            if is_text && end < data.len() && slice.last() != Some(&b'\n') {
+                has_unaligned_chunk = true;
+            }
+            let lc = if is_text && !has_unaligned_chunk {
+                count_logical_lines(slice)
+            } else {
+                0
+            };
+            if chunk_num == 0 && end < data.len() && tabular_active {
+                multi_chunk_tab_hdr = extract_tabular_header(slice);
+            }
+            batch.push(LargeChunkJob {
+                entry_idx,
+                raw_offset: pos as u64,
+                raw_len: slice.len() as u64,
+                line_start: line_cursor,
+                line_count: lc,
+                kind,
+                raw_data: slice.to_vec(),
+                known_tabular_header: if chunk_num > 0 {
+                    multi_chunk_tab_hdr.clone()
+                } else {
+                    None
+                },
+            });
+            line_cursor += lc;
+            pos = end;
+            chunk_num += 1;
+            if batch.len() >= plan.max_in_flight_chunks {
+                flush_batch(&mut batch, w, offset, block_descs, entry_chunks)?;
+            }
+        }
+        flush_batch(&mut batch, w, offset, block_descs, entry_chunks)?;
+        if has_unaligned_chunk {
+            entry.line_count = None;
+            for c in &mut entry_chunks[entry_idx] {
+                c.line_start = 0;
+                c.line_count = 0;
+            }
+        }
+        return Ok(());
+    }
+
+    // Streaming disk path: read chunk-by-chunk with incremental SHA-256 verification (M8)
+    let EntrySource::File(ref source_path) = entry.source else {
+        unreachable!();
+    };
+    let mut reader = BufReader::with_capacity(256 * 1024, File::open(source_path)?);
+    let mut hasher = Sha256::new();
+    let mut total_read = 0u64;
+    let mut raw_offset = 0u64;
+    let mut line_cursor = 0u64;
+    let mut chunk_num = 0usize;
+    let mut multi_chunk_tab_hdr: Option<(u8, Vec<String>)> = None;
+    let mut batch: Vec<LargeChunkJob> = Vec::with_capacity(plan.max_in_flight_chunks);
+
+    loop {
+        let rem_cap = usize::try_from(entry.raw_size.saturating_sub(total_read))
+            .unwrap_or(target)
+            .min(target);
+        let mut chunk_buf = Vec::with_capacity(rem_cap);
+        // Read up to `target` bytes
+        let mut to_read = target;
+        while to_read > 0 {
+            let mut tmp = [0u8; 64 * 1024];
+            let want = to_read.min(tmp.len());
+            let n = reader.read(&mut tmp[..want])?;
+            if n == 0 {
+                break;
+            }
+            chunk_buf.extend_from_slice(&tmp[..n]);
+            to_read -= n;
+        }
+        if chunk_buf.is_empty() {
+            break;
+        }
+
+        // Align text chunks to newline boundary (bounded so pathological no-newline files respect --mem-budget)
+        if is_text && chunk_buf.last() != Some(&b'\n') {
+            let mut ext = 0usize;
+            while ext < max_line_ext {
+                let avail = std::io::BufRead::fill_buf(&mut reader)?;
+                if avail.is_empty() {
+                    break;
+                }
+                let search_len = avail.len().min(max_line_ext - ext);
+                if let Some(nl_pos) = memchr::memchr(b'\n', &avail[..search_len]) {
+                    let take = nl_pos + 1;
+                    chunk_buf.extend_from_slice(&avail[..take]);
+                    std::io::BufRead::consume(&mut reader, take);
+                    break;
+                } else {
+                    chunk_buf.extend_from_slice(&avail[..search_len]);
+                    std::io::BufRead::consume(&mut reader, search_len);
+                    ext += search_len;
+                }
+            }
+        }
+
+        hasher.update(&chunk_buf);
+        total_read += chunk_buf.len() as u64;
+        let has_more = !std::io::BufRead::fill_buf(&mut reader)?.is_empty();
+        if is_text && has_more && chunk_buf.last() != Some(&b'\n') {
+            has_unaligned_chunk = true;
+        }
+
+        let lc = if is_text && !has_unaligned_chunk {
+            count_logical_lines(&chunk_buf)
+        } else {
+            0
+        };
+        if chunk_num == 0 && has_more && tabular_active {
+            multi_chunk_tab_hdr = extract_tabular_header(&chunk_buf);
+        }
+
+        let raw_len = chunk_buf.len() as u64;
+        batch.push(LargeChunkJob {
+            entry_idx,
+            raw_offset,
+            raw_len,
+            line_start: line_cursor,
+            line_count: lc,
+            kind,
+            raw_data: chunk_buf,
+            known_tabular_header: if chunk_num > 0 {
+                multi_chunk_tab_hdr.clone()
+            } else {
+                None
+            },
+        });
+        raw_offset += raw_len;
+        line_cursor += lc;
+        chunk_num += 1;
+
+        if batch.len() >= plan.max_in_flight_chunks {
+            flush_batch(&mut batch, w, offset, block_descs, entry_chunks)?;
+        }
+    }
+
+    if total_read != entry.raw_size {
+        return Err(TfsError::Io(std::io::Error::other(format!(
+            "source file '{}' changed size during pack (was {} B, now {} B)",
+            source_path.display(),
+            entry.raw_size,
+            total_read
+        ))));
+    }
+    let got: [u8; 32] = hasher.finalize().into();
+    if got != entry.sha256 {
+        return Err(TfsError::Io(std::io::Error::other(format!(
+            "source file '{}' was modified concurrently during pack",
+            source_path.display()
+        ))));
+    }
+
+    flush_batch(&mut batch, w, offset, block_descs, entry_chunks)?;
+    if has_unaligned_chunk {
+        entry.line_count = None;
+        for c in &mut entry_chunks[entry_idx] {
+            c.line_start = 0;
+            c.line_count = 0;
+        }
+    }
+    Ok(())
+}
+
 /// Pack one or more files / directories into a unified `.tfs` archive.
 pub fn pack_paths(
     inputs: &[PathBuf],
@@ -779,44 +1335,34 @@ pub fn pack_paths_and_memory(
     opts: &PackOptions,
 ) -> Result<PackSummary> {
     let codec = registry.get(&opts.codec_id)?;
+    let plan = PackResourcePlan::build(&*codec, opts)?;
     if output.is_dir() {
         return Err(TfsError::InvalidFormat(format!(
             "output path '{}' is a directory",
             output.display()
         )));
     }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(plan.effective_jobs)
+        .build()
+        .map_err(|e| TfsError::Io(std::io::Error::other(format!("worker pool init failed: {e}"))))?;
+
     let output_canon = resolve_canonical_path(output);
     let items = collect_inputs(inputs, memory_inputs, output_canon.as_deref())?;
     let single_file_archive = items.len() == 1;
     let cache_limit = opts.small_file_threshold;
+    let cached_total = AtomicUsize::new(0);
 
-    // Step 1: Parallel single-pass scan (retain bytes in-memory for small files)
+    // Step 1: Parallel single-pass streaming scan (bounded small-file cache; 64 KiB stream for large files)
     let scanned: Vec<Result<(InputItem, [u8; 32], DetectedKind, Option<u64>, Option<Vec<u8>>)>> =
-        items
-            .into_par_iter()
-            .map(|mut item| {
-                let (data, is_mem) = match &item.source {
-                    EntrySource::File(p) => (fs::read(p)?, false),
-                    EntrySource::Memory(b) => (b.clone(), true),
-                };
-                item.raw_size = data.len() as u64;
-                let mut hasher = Sha256::new();
-                hasher.update(&data);
-                let sha256: [u8; 32] = hasher.finalize().into();
-                let kind = sniff_content(&data, Some(&item.archive_path));
-                let line_count = if kind.is_text() {
-                    Some(count_logical_lines(&data))
-                } else {
-                    None
-                };
-                let cached = if !is_mem && data.len() <= cache_limit {
-                    Some(data)
-                } else {
-                    None
-                };
-                Ok((item, sha256, kind, line_count, cached))
-            })
-            .collect();
+        pool.install(|| {
+            items
+                .into_par_iter()
+                .map(|item| {
+                    scan_item_streaming(item, cache_limit, plan.max_cached_small_bytes, &cached_total)
+                })
+                .collect()
+        });
 
     // Step 2: Deduplicate exact SHA-256 matches
     let mut prepared = Vec::with_capacity(scanned.len());
@@ -857,236 +1403,53 @@ pub fn pack_paths_and_memory(
     // Note: Single-file archives always go through the transform planner so even small standalone
     // CSVs/logs benefit from reversible transforms!
     let mut small_clusters: BTreeMap<(DetectedKind, String), Vec<usize>> = BTreeMap::new();
-    let mut large_indices: Vec<usize> = Vec::new();
+    let mut medium_prelim: Vec<usize> = Vec::new();
+    let mut stream_large_indices: Vec<usize> = Vec::new();
+    let coalesce_limit =
+        (plan.effective_solid_block_size / 2).max(opts.small_file_threshold) as u64;
 
     for (idx, entry) in prepared.iter().enumerate() {
         if entry.dedup_of.is_some() || entry.raw_size == 0 {
             continue;
         }
-        if !single_file_archive && entry.raw_size as usize <= opts.small_file_threshold {
+        if !single_file_archive && entry.raw_size <= opts.small_file_threshold as u64 {
             let key = (entry.kind, ext_lower(&entry.archive_path));
             small_clusters.entry(key).or_default().push(idx);
-        } else {
-            large_indices.push(idx);
-        }
-    }
-
-    // Step 4: Split large / standalone files into line-aligned chunks and run transform planner in parallel
-    let mut large_jobs: Vec<LargeChunkJob> = Vec::new();
-    for idx in large_indices {
-        let data = match prepared[idx].cached_bytes.take() {
-            Some(b) => b,
-            None => read_verified_source(&prepared[idx])?,
-        };
-        let kind = prepared[idx].kind;
-        let is_text = kind.is_text();
-        let target = opts.large_chunk_size.max(64 * 1024);
-
-        // If multi-chunk Tabular, sniff chunk 0's header once so chunks 1..K share column names!
-        let mut multi_chunk_tab_hdr: Option<(u8, Vec<String>)> = None;
-        let mut pos = 0usize;
-        let mut line_cursor = 0u64;
-        let mut chunk_num = 0usize;
-
-        while pos < data.len() {
-            let mut end = (pos + target).min(data.len());
-            if is_text && end < data.len() {
-                if let Some(nl_rel) = memchr::memchr(b'\n', &data[end..]) {
-                    end = end + nl_rel + 1;
-                } else {
-                    end = data.len();
-                }
-            }
-            let slice = &data[pos..end];
-            let lc = if is_text {
-                count_logical_lines(slice)
-            } else {
-                0
-            };
-
-            let tabular_active = opts.transform_policy == TransformPolicy::Tabular
-                || (opts.transform_policy == TransformPolicy::Auto && kind == DetectedKind::Tabular);
-            if chunk_num == 0 && end < data.len() && tabular_active {
-                multi_chunk_tab_hdr = extract_tabular_header(slice);
-            }
-
-            large_jobs.push(LargeChunkJob {
-                entry_idx: idx,
-                raw_offset: pos as u64,
-                raw_len: slice.len() as u64,
-                line_start: line_cursor,
-                line_count: lc,
-                kind,
-                raw_data: slice.to_vec(),
-                known_tabular_header: if chunk_num > 0 {
-                    multi_chunk_tab_hdr.clone()
-                } else {
-                    None
-                },
-            });
-            line_cursor += lc;
-            pos = end;
-            chunk_num += 1;
-        }
-    }
-
-    let codec_arc = Arc::clone(&codec);
-    let codec_opts = opts.codec_opts.clone();
-
-    let finished_large_res: Vec<Result<FinishedLargeChunk>> = large_jobs
-        .into_par_iter()
-        .map(|job| process_large_chunk(job, &*codec_arc, opts))
-        .collect();
-    let mut finished_large: Vec<FinishedLargeChunk> =
-        finished_large_res.into_iter().collect::<Result<Vec<_>>>()?;
-
-    // Step 4b: Post-transform solid coalescing for multi-file bundles.
-    // Medium single-chunk files (up to solid_block_size / 2, e.g. 1 MB) that fell back to Raw
-    // (such as verbose agent transcripts, JS/JSON bundles, or markdown trees) are coalesced
-    // into `(kind, ext)` bounded solid blocks so cross-file redundancy & dicts are preserved!
-    if !single_file_archive {
-        let coalesce_limit = (opts.solid_block_size / 2).max(opts.small_file_threshold) as u64;
-        let mut entry_chunk_counts: HashMap<usize, usize> = HashMap::new();
-        for item in &finished_large {
-            *entry_chunk_counts.entry(item.entry_idx).or_insert(0) += 1;
-        }
-
-        let mut candidate_groups: BTreeMap<(DetectedKind, String), Vec<usize>> = BTreeMap::new();
-        for item in &finished_large {
-            if item.transform == TransformKind::Raw
-                && item.raw_len <= coalesce_limit
-                && entry_chunk_counts.get(&item.entry_idx).copied() == Some(1)
-            {
-                let e = &prepared[item.entry_idx];
-                let key = (e.kind, ext_lower(&e.archive_path));
-                candidate_groups.entry(key).or_default().push(item.entry_idx);
-            }
-        }
-
-        let mut coalesced_entries: std::collections::HashSet<usize> =
-            std::collections::HashSet::new();
-        for (key, cands) in candidate_groups {
-            let existing = small_clusters.get(&key).map_or(0, Vec::len);
-            if existing + cands.len() >= 2 {
-                for idx in &cands {
-                    coalesced_entries.insert(*idx);
-                }
-                small_clusters.entry(key).or_default().extend(cands);
-            }
-        }
-        if !coalesced_entries.is_empty() {
-            finished_large.retain(|item| !coalesced_entries.contains(&item.entry_idx));
-        }
-    }
-
-    let mut dict_blobs: Vec<(u32, String, Vec<u8>)> = Vec::new();
-    let mut solid_jobs: Vec<SolidBlockJob> = Vec::new();
-
-    // Step 5: Build bounded solid blocks per small/coalesced cluster (+ optional trained dict)
-    for ((_kind, _ext), mut indices) in small_clusters {
-        indices.sort_by(|&a, &b| {
-            let pa = &prepared[a].archive_path;
-            let pb = &prepared[b].archive_path;
-            basename(pa).cmp(basename(pb)).then_with(|| pa.cmp(pb))
-        });
-
-        let mut cluster_jobs: Vec<SolidBlockJob> = Vec::new();
-        let mut cur_buf = Vec::new();
-        let mut cur_slices = Vec::new();
-        let mut sample_bufs: Vec<Vec<u8>> = Vec::new();
-
-        for idx in indices {
-            let data = match prepared[idx].cached_bytes.take() {
-                Some(b) => b,
-                None => read_verified_source(&prepared[idx])?,
-            };
-            if !cur_buf.is_empty() && cur_buf.len() + data.len() > opts.solid_block_size {
-                cluster_jobs.push(SolidBlockJob {
-                    slices: std::mem::take(&mut cur_slices),
-                    raw_data: std::mem::take(&mut cur_buf),
-                    dict_id: None,
-                });
-            }
-            if opts.enable_dict
-                && codec.supports_dict()
-                && sample_bufs.len() < 96
-                && data.len() >= 128
-            {
-                sample_bufs.push(data[..data.len().min(8192)].to_vec());
-            }
-            let off = cur_buf.len() as u64;
-            let lc = prepared[idx].line_count.unwrap_or(0);
-            cur_buf.extend_from_slice(&data);
-            cur_slices.push(PendingSlice {
-                entry_idx: idx,
-                raw_offset: 0,
-                raw_len: data.len() as u64,
-                line_start: 0,
-                line_count: lc,
-                offset_in_block: off,
-            });
-        }
-        if !cur_buf.is_empty() {
-            cluster_jobs.push(SolidBlockJob {
-                slices: cur_slices,
-                raw_data: cur_buf,
-                dict_id: None,
-            });
-        }
-
-        if opts.enable_dict
-            && codec.supports_dict()
-            && cluster_jobs.len() >= 4
-            && sample_bufs.len() >= 16
+        } else if !single_file_archive
+            && entry.raw_size <= coalesce_limit
+            && entry.raw_size <= plan.effective_chunk_size as u64
         {
-            let sample_refs: Vec<&[u8]> = sample_bufs.iter().map(|v| v.as_slice()).collect();
-            if let Ok(Some(dict)) = codec.train_dict(&sample_refs, 64 * 1024) {
-                let probe_n = cluster_jobs.len().min(4);
-                let mut plain_sz = 0usize;
-                let mut dict_sz = 0usize;
-                for j in &cluster_jobs[..probe_n] {
-                    if let Ok(c) = codec.compress(&j.raw_data, &opts.codec_opts) {
-                        plain_sz += c.len();
-                    }
-                    if let Ok(c) = codec.compress_with_dict(&j.raw_data, &dict, &opts.codec_opts) {
-                        dict_sz += c.len();
-                    }
-                }
-                let est_savings =
-                    (plain_sz.saturating_sub(dict_sz)) * cluster_jobs.len() / probe_n;
-                if est_savings > dict.len() + 1024 {
-                    let did = dict_blobs.len() as u32;
-                    dict_blobs.push((did, codec.id().to_string(), dict));
-                    for j in &mut cluster_jobs {
-                        j.dict_id = Some(did);
-                    }
-                }
-            }
+            medium_prelim.push(idx);
+        } else {
+            stream_large_indices.push(idx);
         }
-
-        solid_jobs.extend(cluster_jobs);
     }
 
-    // Step 6: Compress solid blocks in parallel!
-    let dict_lookup: HashMap<u32, &[u8]> = dict_blobs
-        .iter()
-        .map(|(id, _, blob)| (*id, blob.as_slice()))
-        .collect();
+    // M8: Pre-count `(kind, ext)` frequencies so lone medium candidates that can never coalesce
+    // into a >=2 group bypass Step 4a and stream directly once in Step 6.
+    let mut medium_candidates: Vec<usize> = Vec::new();
+    if !medium_prelim.is_empty() {
+        let mut group_counts: HashMap<(DetectedKind, String), usize> = HashMap::new();
+        for (k, v) in &small_clusters {
+            *group_counts.entry(k.clone()).or_insert(0) += v.len();
+        }
+        for &idx in &medium_prelim {
+            let e = &prepared[idx];
+            let key = (e.kind, ext_lower(&e.archive_path));
+            *group_counts.entry(key).or_insert(0) += 1;
+        }
+        for idx in medium_prelim {
+            let e = &prepared[idx];
+            let key = (e.kind, ext_lower(&e.archive_path));
+            if group_counts.get(&key).copied().unwrap_or(0) >= 2 {
+                medium_candidates.push(idx);
+            } else {
+                stream_large_indices.push(idx);
+            }
+        }
+    }
 
-    let finished_solid: Vec<Result<FinishedSolidBlock>> = solid_jobs
-        .into_par_iter()
-        .map(|job| {
-            let dict = job.dict_id.map(|id| (id, dict_lookup[&id]));
-            let block = compress_with_store_fallback(&*codec_arc, &job.raw_data, dict, &codec_opts)?;
-            Ok(FinishedSolidBlock {
-                block,
-                slices: job.slices,
-            })
-        })
-        .collect();
-
-    // Step 7: Write Header -> Dicts -> Blocks -> Compressed CBOR Footer -> Trailer
-    // H8: Write via sibling tempfile, optionally verify, then atomically rename into place.
+    // Open sibling tempfile & write Header upfront so compressed blocks stream straight to disk!
     if let Some(parent) = output.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -1104,103 +1467,329 @@ pub fn pack_paths_and_memory(
     w.write_all(&header.to_bytes())?;
     offset += HEADER_LEN as u64;
 
-    let mut dict_descs = Vec::with_capacity(dict_blobs.len());
-    for (dict_id, codec_id, blob) in dict_blobs {
-        let crc32 = crc32fast::hash(&blob);
-        w.write_all(&blob)?;
-        dict_descs.push(DictDesc {
-            dict_id,
-            codec_id,
-            offset,
-            len: blob.len() as u32,
-            crc32,
-        });
-        offset += blob.len() as u64;
-    }
-
-    let mut entry_chunks: Vec<Vec<ChunkDesc>> = vec![Vec::new(); prepared.len()];
+    let mut dict_descs: Vec<DictDesc> = Vec::new();
     let mut block_descs: Vec<BlockDesc> = Vec::new();
+    let mut entry_chunks: Vec<Vec<ChunkDesc>> = vec![Vec::new(); prepared.len()];
 
-    for res in finished_solid {
-        let item = res?;
-        let block_id = block_descs.len() as u32;
-        let comp_len = item.block.comp_data.len() as u64;
-        w.write_all(&item.block.comp_data)?;
-        block_descs.push(BlockDesc {
-            block_id,
-            offset,
-            comp_len,
-            raw_len: item.block.raw_len,
-            codec_id: item.block.codec_id,
-            codec_opts: item.block.codec_opts,
-            dict_id: item.block.dict_id,
-            crc32: item.block.crc32,
-        });
-        offset += comp_len;
+    let codec_arc = Arc::clone(&codec);
+    let codec_opts = opts.codec_opts.clone();
 
-        for s in item.slices {
-            entry_chunks[s.entry_idx].push(ChunkDesc {
-                raw_offset: s.raw_offset,
-                raw_len: s.raw_len,
-                line_start: s.line_start,
-                line_count: s.line_count,
-                transform: TransformKind::Raw,
-                transform_meta: None,
-                streams: vec![StreamRef {
-                    role: "raw".to_string(),
-                    block_id,
-                    offset_in_block: s.offset_in_block,
-                    len: s.raw_len,
-                }],
-                seek_table: None,
-                zone_maps: None,
+    // Step 4a: Medium single-chunk candidates in multi-file bundles (bounded batches).
+    // Transformed entries write immediately to disk; Raw fallbacks coalesce into small_clusters
+    // if their (kind, ext) group has >= 2 files!
+    if !medium_candidates.is_empty() {
+        let mut raw_medium_groups: BTreeMap<(DetectedKind, String), Vec<usize>> = BTreeMap::new();
+        for chunk_indices in medium_candidates.chunks(plan.max_in_flight_chunks) {
+            let mut batch = Vec::with_capacity(chunk_indices.len());
+            for &idx in chunk_indices {
+                let data = match prepared[idx].cached_bytes.take() {
+                    Some(b) => b,
+                    None => read_verified_source(&prepared[idx])?,
+                };
+                let lc = prepared[idx].line_count.unwrap_or(0);
+                batch.push(LargeChunkJob {
+                    entry_idx: idx,
+                    raw_offset: 0,
+                    raw_len: data.len() as u64,
+                    line_start: 0,
+                    line_count: lc,
+                    kind: prepared[idx].kind,
+                    raw_data: data,
+                    known_tabular_header: None,
+                });
+            }
+            let finished_res: Vec<Result<FinishedLargeChunk>> = pool.install(|| {
+                batch
+                    .into_par_iter()
+                    .map(|job| process_large_chunk(job, &*codec_arc, opts, plan.codec_limits))
+                    .collect()
             });
+            for res in finished_res {
+                let item = res?;
+                if item.transform == TransformKind::Raw {
+                    let e = &prepared[item.entry_idx];
+                    let key = (e.kind, ext_lower(&e.archive_path));
+                    raw_medium_groups.entry(key).or_default().push(item.entry_idx);
+                    // Drop item's compressed buffer immediately; it will be coalesced or streamed below
+                } else {
+                    write_large_chunk_to_writer(
+                        &mut w,
+                        &mut offset,
+                        &mut block_descs,
+                        &mut entry_chunks,
+                        item,
+                    )?;
+                }
+            }
+        }
+        for (key, cands) in raw_medium_groups {
+            let existing = small_clusters.get(&key).map_or(0, Vec::len);
+            if existing + cands.len() >= 2 {
+                small_clusters.entry(key).or_default().extend(cands);
+            } else {
+                stream_large_indices.extend(cands);
+            }
         }
     }
 
-    for item in finished_large {
-        let base_block_id = block_descs.len() as u32;
-        for blk in item.blocks {
-            let block_id = block_descs.len() as u32;
-            let comp_len = blk.comp_data.len() as u64;
-            w.write_all(&blk.comp_data)?;
-            block_descs.push(BlockDesc {
-                block_id,
-                offset,
-                comp_len,
-                raw_len: blk.raw_len,
-                codec_id: blk.codec_id,
-                codec_opts: blk.codec_opts,
-                dict_id: blk.dict_id,
-                crc32: blk.crc32,
-            });
-            offset += comp_len;
+    // Step 5: Stream bounded solid blocks per small/coalesced cluster (+ optional trained dict)
+    for ((_kind, _ext), mut indices) in small_clusters {
+        indices.sort_by(|&a, &b| {
+            let pa = &prepared[a].archive_path;
+            let pb = &prepared[b].archive_path;
+            basename(pa).cmp(basename(pb)).then_with(|| pa.cmp(pb))
+        });
+
+        let cluster_total_bytes: u64 = indices.iter().map(|&i| prepared[i].raw_size).sum();
+        let may_train_dict = opts.enable_dict
+            && codec.supports_dict()
+            && cluster_total_bytes >= (plan.effective_solid_block_size as u64).saturating_mul(3);
+
+        let mut sample_bufs: Vec<Vec<u8>> = Vec::new();
+        if may_train_dict {
+            for &idx in &indices {
+                if sample_bufs.len() >= 96 {
+                    break;
+                }
+                if prepared[idx].raw_size >= 128 {
+                    if let Some(s) = read_prefix_sample(&prepared[idx], 8192) {
+                        if s.len() >= 128 {
+                            sample_bufs.push(s);
+                        }
+                    }
+                }
+            }
         }
 
-        let streams = item
-            .stream_refs
-            .into_iter()
-            .map(|(role, local_idx, off, len)| StreamRef {
-                role,
-                block_id: base_block_id + local_idx as u32,
+        let mut active_dict: Option<(u32, Vec<u8>)> = None;
+        let mut dict_decided = !may_train_dict || sample_bufs.len() < 16;
+        let mut pending_solid: Vec<SolidBlockJob> = Vec::new();
+        let mut cur_buf = Vec::new();
+        let mut cur_slices = Vec::new();
+
+        let flush_solid_batch = |batch: &mut Vec<SolidBlockJob>,
+                                 dict_opt: Option<&(u32, Vec<u8>)>,
+                                 w: &mut BufWriter<File>,
+                                 offset: &mut u64,
+                                 block_descs: &mut Vec<BlockDesc>,
+                                 entry_chunks: &mut [Vec<ChunkDesc>]|
+         -> Result<()> {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            let jobs = std::mem::take(batch);
+            let finished: Vec<Result<FinishedSolidBlock>> = pool.install(|| {
+                jobs.into_par_iter()
+                    .map(|job| {
+                        let dict_ref =
+                            dict_opt.map(|(id, blob)| (*id, blob.as_slice()));
+                        let block = compress_with_store_fallback(
+                            &*codec_arc,
+                            &job.raw_data,
+                            dict_ref,
+                            &codec_opts,
+                            plan.codec_limits,
+                        )?;
+                        Ok(FinishedSolidBlock {
+                            block,
+                            slices: job.slices,
+                        })
+                    })
+                    .collect()
+            });
+            for res in finished {
+                write_solid_block_to_writer(w, offset, block_descs, entry_chunks, res?)?;
+            }
+            Ok(())
+        };
+
+        let flush_threshold = plan.max_in_flight_chunks.max(1);
+        let est_total_blocks: u64 = cluster_total_bytes
+            .div_ceil(plan.effective_solid_block_size as u64)
+            .max(4);
+
+        for idx in indices {
+            let data = match prepared[idx].cached_bytes.take() {
+                Some(b) => b,
+                None => read_verified_source(&prepared[idx])?,
+            };
+            if !cur_buf.is_empty()
+                && cur_buf.len() + data.len() > plan.effective_solid_block_size
+            {
+                pending_solid.push(SolidBlockJob {
+                    slices: std::mem::take(&mut cur_slices),
+                    raw_data: std::mem::take(&mut cur_buf),
+                });
+
+                if !dict_decided && pending_solid.len() >= 4 {
+                    dict_decided = true;
+                    let sample_refs: Vec<&[u8]> =
+                        sample_bufs.iter().map(|v| v.as_slice()).collect();
+                    if let Ok(Some(dict)) = codec.train_dict(&sample_refs, 64 * 1024) {
+                        let probe_n = pending_solid.len().min(4);
+                        let mut plain_sz = 0u64;
+                        let mut dict_sz = 0u64;
+                        let mut probe_ok = true;
+                        for j in &pending_solid[..probe_n] {
+                            match (
+                                codec.compress_with_limits(
+                                    &j.raw_data,
+                                    &opts.codec_opts,
+                                    plan.codec_limits,
+                                ),
+                                codec.compress_with_dict_and_limits(
+                                    &j.raw_data,
+                                    &dict,
+                                    &opts.codec_opts,
+                                    plan.codec_limits,
+                                ),
+                            ) {
+                                (Ok(cp), Ok(cd)) => {
+                                    plain_sz = plain_sz.saturating_add(cp.len() as u64);
+                                    dict_sz = dict_sz.saturating_add(cd.len() as u64);
+                                }
+                                _ => {
+                                    probe_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if probe_ok {
+                            let est_savings = plain_sz
+                                .saturating_sub(dict_sz)
+                                .saturating_mul(est_total_blocks)
+                                / (probe_n as u64);
+                            if est_savings > (dict.len() as u64).saturating_add(1024) {
+                                let did = dict_descs.len() as u32;
+                                let crc32 = crc32fast::hash(&dict);
+                                w.write_all(&dict)?;
+                                dict_descs.push(DictDesc {
+                                    dict_id: did,
+                                    codec_id: codec.id().to_string(),
+                                    offset,
+                                    len: dict.len() as u32,
+                                    crc32,
+                                });
+                                offset += dict.len() as u64;
+                                active_dict = Some((did, dict));
+                            }
+                        }
+                    }
+                    sample_bufs.clear();
+                    sample_bufs.shrink_to_fit();
+                }
+
+                if dict_decided && pending_solid.len() >= flush_threshold {
+                    flush_solid_batch(
+                        &mut pending_solid,
+                        active_dict.as_ref(),
+                        &mut w,
+                        &mut offset,
+                        &mut block_descs,
+                        &mut entry_chunks,
+                    )?;
+                }
+            }
+
+            let off = cur_buf.len() as u64;
+            let lc = prepared[idx].line_count.unwrap_or(0);
+            cur_buf.extend_from_slice(&data);
+            cur_slices.push(PendingSlice {
+                entry_idx: idx,
+                raw_offset: 0,
+                raw_len: data.len() as u64,
+                line_start: 0,
+                line_count: lc,
                 offset_in_block: off,
-                len,
-            })
-            .collect();
-
-        entry_chunks[item.entry_idx].push(ChunkDesc {
-            raw_offset: item.raw_offset,
-            raw_len: item.raw_len,
-            line_start: item.line_start,
-            line_count: item.line_count,
-            transform: item.transform,
-            transform_meta: item.transform_meta,
-            streams,
-            seek_table: None,
-            zone_maps: None,
-        });
+            });
+        }
+        if !cur_buf.is_empty() {
+            pending_solid.push(SolidBlockJob {
+                slices: cur_slices,
+                raw_data: cur_buf,
+            });
+        }
+        // Final dict check if the cluster produced exactly 4 blocks on the final push
+        if !dict_decided && pending_solid.len() >= 4 && sample_bufs.len() >= 16 {
+            let sample_refs: Vec<&[u8]> = sample_bufs.iter().map(|v| v.as_slice()).collect();
+            if let Ok(Some(dict)) = codec.train_dict(&sample_refs, 64 * 1024) {
+                let probe_n = pending_solid.len().min(4);
+                let mut plain_sz = 0u64;
+                let mut dict_sz = 0u64;
+                let mut probe_ok = true;
+                for j in &pending_solid[..probe_n] {
+                    match (
+                        codec.compress_with_limits(
+                            &j.raw_data,
+                            &opts.codec_opts,
+                            plan.codec_limits,
+                        ),
+                        codec.compress_with_dict_and_limits(
+                            &j.raw_data,
+                            &dict,
+                            &opts.codec_opts,
+                            plan.codec_limits,
+                        ),
+                    ) {
+                        (Ok(cp), Ok(cd)) => {
+                            plain_sz = plain_sz.saturating_add(cp.len() as u64);
+                            dict_sz = dict_sz.saturating_add(cd.len() as u64);
+                        }
+                        _ => {
+                            probe_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if probe_ok {
+                    let est_savings = plain_sz
+                        .saturating_sub(dict_sz)
+                        .saturating_mul(pending_solid.len() as u64)
+                        / (probe_n as u64);
+                    if est_savings > (dict.len() as u64).saturating_add(1024) {
+                        let did = dict_descs.len() as u32;
+                        let crc32 = crc32fast::hash(&dict);
+                        w.write_all(&dict)?;
+                        dict_descs.push(DictDesc {
+                            dict_id: did,
+                            codec_id: codec.id().to_string(),
+                            offset,
+                            len: dict.len() as u32,
+                            crc32,
+                        });
+                        offset += dict.len() as u64;
+                        active_dict = Some((did, dict));
+                    }
+                }
+            }
+        }
+        flush_solid_batch(
+            &mut pending_solid,
+            active_dict.as_ref(),
+            &mut w,
+            &mut offset,
+            &mut block_descs,
+            &mut entry_chunks,
+        )?;
     }
 
+    // Step 6: Stream large / standalone files directly from disk into bounded parallel batches
+    for idx in stream_large_indices {
+        stream_large_entry_and_write(
+            idx,
+            &mut prepared[idx],
+            &pool,
+            &codec_arc,
+            opts,
+            plan,
+            &mut w,
+            &mut offset,
+            &mut block_descs,
+            &mut entry_chunks,
+        )?;
+    }
+
+    // Step 7: Write Compressed CBOR Footer -> Trailer -> optional verify -> atomic rename
     let mut entries = Vec::with_capacity(prepared.len());
     for (idx, p) in prepared.into_iter().enumerate() {
         let mut chunks = std::mem::take(&mut entry_chunks[idx]);
@@ -1252,10 +1841,12 @@ pub fn pack_paths_and_memory(
     w.write_all(&footer_bytes)?;
     offset += footer_bytes.len() as u64;
 
+    let footer_raw_len = u32::try_from(cbor_raw.len())
+        .map_err(|_| TfsError::InvalidFormat("catalog CBOR exceeds 4 GiB trailer limit".into()))?;
     let trailer = ArchiveTrailer {
         footer_offset,
         footer_comp_len: footer_bytes.len() as u64,
-        footer_raw_len: cbor_raw.len() as u32,
+        footer_raw_len,
         footer_crc32,
         footer_codec_tag,
     };
@@ -1266,7 +1857,17 @@ pub fn pack_paths_and_memory(
 
     if opts.verify_after_write {
         let arc = crate::container::Archive::open(&temp_path, Arc::clone(&registry))?;
-        arc.verify()?;
+        if let Some(budget) = opts.mem_budget_bytes {
+            let cache_cap = if budget < 8 * 1024 * 1024 {
+                0usize
+            } else {
+                usize::try_from(budget / 4)
+                    .unwrap_or(64 * 1024 * 1024)
+                    .min(64 * 1024 * 1024)
+            };
+            let _ = arc.set_block_cache_max_bytes(cache_cap);
+        }
+        arc.verify_with_options(Some(plan.effective_jobs), plan.codec_limits)?;
     }
 
     fs::rename(&temp_path, output)?;

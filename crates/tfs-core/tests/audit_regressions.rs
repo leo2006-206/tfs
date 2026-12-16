@@ -766,3 +766,253 @@ fn m15_csv_header_escaped_quotes_and_raw_preamble_schema_count() {
     }
     let _ = fs::remove_dir_all(&td);
 }
+
+// ============================================================================
+// ROUND 2 ADVERSARIAL AUDIT REGRESSIONS (M3, M4, M8)
+// ============================================================================
+
+#[test]
+fn r2_m3_unpack_configured_restores_archive_cache_limit() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tfs_core::ops::{unpack_archive_configured, UnpackOptions};
+    use tfs_core::{ByteCodec, CodecOptions, CodecResourceLimits};
+
+    struct CountingDecompCodec {
+        decomp_calls: Arc<AtomicUsize>,
+    }
+    impl ByteCodec for CountingDecompCodec {
+        fn id(&self) -> &str {
+            "custom:count_decomp_m3"
+        }
+        fn compress(&self, input: &[u8], _opts: &CodecOptions) -> tfs_core::Result<Vec<u8>> {
+            // Shrink by 1 byte? No, return smaller synthetic payload? Use store? Wait: pack falls back to store
+            // if comp.len() >= input.len(), so compress with zstd!
+            zstd::bulk::compress(input, 1).map_err(|e| tfs_core::TfsError::Codec {
+                codec: self.id().into(),
+                message: e.to_string(),
+            })
+        }
+        fn decompress(&self, input: &[u8], raw_len: usize) -> tfs_core::Result<Vec<u8>> {
+            self.decomp_calls.fetch_add(1, Ordering::SeqCst);
+            zstd::bulk::decompress(input, raw_len).map_err(|e| tfs_core::TfsError::Codec {
+                codec: self.id().into(),
+                message: e.to_string(),
+            })
+        }
+        fn decompress_with_limits(
+            &self,
+            input: &[u8],
+            raw_len: usize,
+            _limits: CodecResourceLimits,
+        ) -> tfs_core::Result<Vec<u8>> {
+            self.decompress(input, raw_len)
+        }
+    }
+
+    let td = temp_dir("r2_m3");
+    let src = td.join("a.txt");
+    fs::write(&src, "hello repeated content ".repeat(200)).unwrap();
+    let arc_path = td.join("a.tfs");
+
+    let decomp_calls = Arc::new(AtomicUsize::new(0));
+    let reg = Arc::new(CodecRegistry::with_builtins());
+    reg.register_custom(Arc::new(CountingDecompCodec {
+        decomp_calls: Arc::clone(&decomp_calls),
+    }))
+    .unwrap();
+
+    pack_paths(
+        &[src],
+        &arc_path,
+        Arc::clone(&reg),
+        &PackOptions {
+            codec_id: "custom:count_decomp_m3".into(),
+            transform_policy: TransformPolicy::Raw,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let arc = Archive::open(&arc_path, reg).unwrap();
+    // Unpack with 2 MiB budget (which sets cache=0 during unpack)
+    unpack_archive_configured(
+        &arc,
+        &td.join("out"),
+        &UnpackOptions {
+            mem_budget_bytes: Some(2 * 1024 * 1024),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Subsequent reads on the same Archive handle must still benefit from the restored block cache!
+    decomp_calls.store(0, Ordering::SeqCst);
+    let _ = arc.read_block(0).unwrap();
+    let _ = arc.read_block(0).unwrap();
+    assert_eq!(
+        decomp_calls.load(Ordering::SeqCst),
+        1,
+        "unpack_archive_configured permanently disabled Archive block_cache!"
+    );
+
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn r2_m4_dict_probe_failure_does_not_treat_error_as_zero_bytes() {
+    use tfs_core::{ByteCodec, CodecOptions, CodecResourceLimits};
+
+    struct BrokenDictCodec;
+    impl ByteCodec for BrokenDictCodec {
+        fn id(&self) -> &str {
+            "custom:broken_dict_m4"
+        }
+        fn supports_dict(&self) -> bool {
+            true
+        }
+        fn train_dict(
+            &self,
+            _samples: &[&[u8]],
+            _max_dict_bytes: usize,
+        ) -> tfs_core::Result<Option<Vec<u8>>> {
+            Ok(Some(vec![0xAB; 2048]))
+        }
+        fn compress(&self, input: &[u8], _opts: &CodecOptions) -> tfs_core::Result<Vec<u8>> {
+            zstd::bulk::compress(input, 1).map_err(|e| tfs_core::TfsError::Codec {
+                codec: self.id().into(),
+                message: e.to_string(),
+            })
+        }
+        fn decompress(&self, input: &[u8], raw_len: usize) -> tfs_core::Result<Vec<u8>> {
+            zstd::bulk::decompress(input, raw_len).map_err(|e| tfs_core::TfsError::Codec {
+                codec: self.id().into(),
+                message: e.to_string(),
+            })
+        }
+        fn compress_with_dict(
+            &self,
+            _input: &[u8],
+            _dict: &[u8],
+            _opts: &CodecOptions,
+        ) -> tfs_core::Result<Vec<u8>> {
+            Err(tfs_core::TfsError::Codec {
+                codec: self.id().into(),
+                message: "simulated dict compression failure".into(),
+            })
+        }
+        fn compress_with_dict_and_limits(
+            &self,
+            input: &[u8],
+            dict: &[u8],
+            opts: &CodecOptions,
+            _limits: CodecResourceLimits,
+        ) -> tfs_core::Result<Vec<u8>> {
+            self.compress_with_dict(input, dict, opts)
+        }
+    }
+
+    let td = temp_dir("r2_m4");
+    let dir = td.join("files");
+    fs::create_dir_all(&dir).unwrap();
+    // Create 20 small files totaling > 4 solid blocks (solid_block_size = 64 KiB) with varied bytes
+    // so plain compressed size exceeds dict.len() + 1024 (~3 KiB).
+    let mut state: u64 = 0x1234_5678_9ABC_DEF0;
+    for i in 0..20 {
+        let mut body = Vec::with_capacity(18 * 1024);
+        for _ in 0..(18 * 1024) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            body.push(b'a' + (state % 26) as u8);
+        }
+        fs::write(dir.join(format!("f_{i:02}.txt")), body).unwrap();
+    }
+
+    let reg = Arc::new(CodecRegistry::with_builtins());
+    reg.register_custom(Arc::new(BrokenDictCodec)).unwrap();
+    let out = td.join("out.tfs");
+    let summary = pack_paths(
+        &[dir],
+        &out,
+        reg,
+        &PackOptions {
+            codec_id: "custom:broken_dict_m4".into(),
+            solid_block_size: 64 * 1024,
+            enable_dict: true,
+            verify_after_write: true,
+            ..Default::default()
+        },
+    )
+    .expect("dict probe failure should fall back to plain compression, not crash pack!");
+    assert_eq!(summary.dicts, 0, "broken dict should not have been written into archive");
+
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn r2_m8_lone_raw_medium_file_not_compressed_twice() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tfs_core::{ByteCodec, CodecOptions, CodecResourceLimits};
+
+    struct CountingCompressCodec {
+        calls: Arc<AtomicUsize>,
+    }
+    impl ByteCodec for CountingCompressCodec {
+        fn id(&self) -> &str {
+            "custom:count_comp_m8"
+        }
+        fn compress(&self, input: &[u8], _opts: &CodecOptions) -> tfs_core::Result<Vec<u8>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(input.to_vec())
+        }
+        fn compress_with_limits(
+            &self,
+            input: &[u8],
+            opts: &CodecOptions,
+            _limits: CodecResourceLimits,
+        ) -> tfs_core::Result<Vec<u8>> {
+            self.compress(input, opts)
+        }
+        fn decompress(&self, input: &[u8], _raw_len: usize) -> tfs_core::Result<Vec<u8>> {
+            Ok(input.to_vec())
+        }
+    }
+
+    let td = temp_dir("r2_m8");
+    let dir = td.join("mix");
+    fs::create_dir_all(&dir).unwrap();
+    // 1 lone medium binary file (128 KiB, > 64 KiB small_file_threshold, <= 1 MiB coalesce_limit)
+    // + 2 small text files (different kind/ext)
+    fs::write(dir.join("lone.bin"), vec![0u8; 128 * 1024]).unwrap();
+    fs::write(dir.join("a.txt"), b"alpha\n").unwrap();
+    fs::write(dir.join("b.txt"), b"beta\n").unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let reg = Arc::new(CodecRegistry::with_builtins());
+    reg.register_custom(Arc::new(CountingCompressCodec {
+        calls: Arc::clone(&calls),
+    }))
+    .unwrap();
+
+    pack_paths(
+        &[dir],
+        &td.join("mix.tfs"),
+        reg,
+        &PackOptions {
+            codec_id: "custom:count_comp_m8".into(),
+            transform_policy: TransformPolicy::Raw,
+            enable_dict: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Expect exactly 2 compress calls: 1 for solid block (a.txt + b.txt), 1 for lone.bin (NOT 2 for lone.bin!)
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "lone medium Raw file was compressed twice!"
+    );
+
+    let _ = fs::remove_dir_all(&td);
+}

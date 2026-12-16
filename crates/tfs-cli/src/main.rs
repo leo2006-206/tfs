@@ -11,12 +11,13 @@ use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use tfs_core::container::{format_verify_issues, pack_paths, pack_paths_and_memory};
 use tfs_core::ops::{
     archive_info, cat_entry, find_entries, grep_archive, head_lines, slice_lines, tail_lines,
-    unpack_archive_with_options, unpack_entry_to_file, wc_entries, ArchiveInfo, FindFilter,
-    GrepMatch, GrepOptions,
+    unpack_archive_configured, unpack_entry_to_file_configured, wc_entries, ArchiveInfo,
+    FindFilter, GrepMatch, GrepOptions, UnpackOptions,
 };
 use tfs_core::{
-    inspect_schema, query_entry, Archive, CodecOptions, CodecRegistry, DetectedKind, EntrySchema,
-    MemoryInput, PackOptions, QueryOptions, RoundtripMode, TfsError, TransformPolicy,
+    inspect_schema, max_allowed_jobs, parse_byte_size, query_entry, Archive, CodecOptions,
+    CodecRegistry, DetectedKind, EntrySchema, MemoryInput, PackOptions, QueryOptions,
+    RoundtripMode, TfsError, TransformPolicy, MIN_MEM_BUDGET_BYTES,
 };
 
 #[derive(Parser)]
@@ -25,7 +26,7 @@ use tfs_core::{
     version,
     disable_help_subcommand = true,
     about = "Text Files Saver — format-aware compression & querying for text and structured data",
-    after_help = "DISCOVERY & PIPING:\n  Run `tfs help --json` for the complete machine-readable CLI command & flag schema.\n  Run `tfs help <topic>` for curated guides: query, json, globs, transforms, exit-codes.\n  Stream any archive member into external tools with `tfs cat`:\n    tfs cat app.log.tfs | rg ERROR\n    tfs cat bundle.tfs:data/events.jsonl | jq '.type'\n    tfs query data.csv.tfs --select id,latency_ms --format csv | awk -F, '...'"
+    after_help = "DISCOVERY, PYTHON & PIPING:\n  Run `tfs help --json` for the complete machine-readable CLI command & flag schema.\n  Run `tfs help <topic>` for curated guides: python, query, json, globs, transforms, exit-codes.\n  Python API (`import tfs`): run `tfs help python` to read/query `.tfs` CSV & JSONL archives\n    directly in Python (`arc.read_columns(...)`, `arc.query(...)`) with zero extraction.\n  Stream any archive member into external tools with `tfs cat`:\n    tfs cat app.log.tfs | rg ERROR\n    tfs cat bundle.tfs:data/events.jsonl | jq '.type'\n    tfs query data.csv.tfs --select id,latency_ms --format csv | awk -F, '...'"
 )]
 struct Cli {
     /// Emit machine-readable JSON output where supported
@@ -120,6 +121,9 @@ enum Commands {
     Codecs,
 
     /// Pack one or more files, directory trees, or stdin (`-`) into a .tfs archive
+    #[command(
+        after_help = "EXAMPLES:\n  tfs pack data.csv --verify                                    # writes data.csv.tfs\n  tfs pack ./logs -o logs.tfs -j 4 --mem-budget 256M --verify   # bounded CPU & RAM\n  tfs pack ./big.csv -o big.tfs --codec xz --level 6 --mem-budget 512M\n  pg_dump db | tfs pack - -o backup.sql.tfs --name backup.sql\n\nNOTES:\n  Symlinks and empty directories are skipped; non-UTF-8 paths are rejected."
+    )]
     Pack {
         /// Input file(s), directory path(s), or '-' to read from stdin
         #[arg(required = true)]
@@ -141,7 +145,7 @@ enum Commands {
         #[arg(long, default_value = "zstd")]
         codec: String,
 
-        /// Codec compression level (codec-specific default if omitted)
+        /// Codec compression level (zstd: -131072..=22 [default 3]; xz: 0..=9 [default 6])
         #[arg(long, allow_hyphen_values = true)]
         level: Option<i32>,
 
@@ -172,9 +176,20 @@ enum Commands {
         /// Verify archive integrity (CRC32 + SHA-256) immediately after writing
         #[arg(long)]
         verify: bool,
+
+        /// Maximum CPU worker threads (default: auto-detect cores; may be capped by --mem-budget)
+        #[arg(short = 'j', long = "jobs", visible_alias = "threads", value_name = "N")]
+        jobs: Option<usize>,
+
+        /// Soft RAM budget across workers & codecs, e.g. 128M, 512MiB, 2G (minimum: 1M)
+        #[arg(long = "mem-budget", visible_alias = "max-mem", value_name = "SIZE")]
+        mem_budget: Option<String>,
     },
 
     /// Unpack an archive into a directory, or a single `archive.tfs:member` to a file path
+    #[command(
+        after_help = "EXAMPLES:\n  tfs unpack bundle.tfs -o ./restored -j 4 --mem-budget 256M\n  tfs unpack bundle.tfs -g '*.csv' -o ./csvs --force\n  tfs unpack bundle.tfs:logs/app.log -o ./app.log\n\nNOTES:\n  Refuses to overwrite existing files by default (pass -f/--force to overwrite).\n  If you only need to inspect or analyze data in Python, prefer `tfs help python` (zero extraction)."
+    )]
     Unpack {
         /// Archive path (.tfs) or `archive.tfs:member`
         target: String,
@@ -193,6 +208,14 @@ enum Commands {
         /// Overwrite existing files at the destination
         #[arg(short = 'f', long)]
         force: bool,
+
+        /// Maximum CPU worker threads for parallel extraction (default: auto-detect cores)
+        #[arg(short = 'j', long = "jobs", visible_alias = "threads", value_name = "N")]
+        jobs: Option<usize>,
+
+        /// Soft RAM budget for block cache & codec decoders, e.g. 128M, 512MiB, 2G (minimum: 1M)
+        #[arg(long = "mem-budget", visible_alias = "max-mem", value_name = "SIZE")]
+        mem_budget: Option<String>,
     },
 
     /// Verify block CRC32 checksums and strict SHA-256 digests for one or more archives
@@ -200,6 +223,14 @@ enum Commands {
         /// Archive path(s) (.tfs)
         #[arg(required = true)]
         archives: Vec<PathBuf>,
+
+        /// Maximum CPU worker threads (default: auto-detect cores)
+        #[arg(short = 'j', long = "jobs", visible_alias = "threads", value_name = "N")]
+        jobs: Option<usize>,
+
+        /// Soft RAM budget for block cache & codec decoders, e.g. 128M, 512MiB, 2G (minimum: 1M)
+        #[arg(long = "mem-budget", visible_alias = "max-mem", value_name = "SIZE")]
+        mem_budget: Option<String>,
     },
 
     /// Show archive statistics, compression ratio, codecs, and content kinds
@@ -209,7 +240,7 @@ enum Commands {
         archives: Vec<PathBuf>,
     },
 
-    /// List and filter entries inside a .tfs archive (alias: find)
+    /// List and filter entries inside a .tfs archive
     #[command(visible_alias = "find")]
     Ls {
         /// Archive path (.tfs)
@@ -353,6 +384,9 @@ enum Commands {
     },
 
     /// Inspect CSV/TSV columns or JSONL keys & schema shapes (O(1) metadata-only when transformed)
+    #[command(
+        after_help = "NEXT STEPS:\n  Query directly from CLI: `tfs query <target> -s col1,col2 -w \"...\"` (see `tfs help query`).\n  Read directly in Python: `tfs help python` (`arc.read_columns(...)`, zero CSV extraction)."
+    )]
     Schema {
         /// Target archive or `archive.tfs:member`
         target: String,
@@ -360,7 +394,7 @@ enum Commands {
 
     /// Run a column/field-pruned structured query over CSV/TSV or JSONL
     #[command(
-        after_help = "PIPING:\n  Pipe `--format csv` or `--format jsonl` into external tools for sorting or aggregation (e.g. `tfs query data.csv.tfs -f csv | sort` or `-f jsonl | jq ...`)."
+        after_help = "PIPING:\n  Pipe `--format csv` or `--format jsonl` into external tools for sorting or aggregation (e.g. `tfs query data.csv.tfs -f csv | sort` or `-f jsonl | jq ...`).\n\nPYTHON:\n  To analyze `.tfs` CSV/JSONL directly in Python/pandas/polars without extracting CSVs, run `tfs help python` (`arc.read_columns(...)`).\n  For `--where` operators and syntax, run `tfs help query`."
     )]
     Query {
         /// Target archive or `archive.tfs:member`
@@ -393,7 +427,7 @@ enum Commands {
 
     /// Show built-in documentation, a subcommand/topic guide, or the full CLI schema with `--json`
     Help {
-        /// Optional subcommand name or topic (`query`, `json`, `globs`, `transforms`, `exit-codes`)
+        /// Optional subcommand name or topic (`python`, `query`, `json`, `globs`, `transforms`, `exit-codes`)
         topic: Option<String>,
     },
 }
@@ -578,6 +612,10 @@ fn write_json_bounded(val: &serde_json::Value, max_bytes: Option<usize>) -> Resu
     if env_min.len() <= cap {
         return write_text_bounded(env_min, None);
     }
+    let _ = writeln!(
+        io::stderr(),
+        "[tfs: json stdout truncated (full_bytes={full_bytes}, --max-bytes={cap}); increase --max-bytes or narrow query]"
+    );
     if cap >= 2 {
         return write_text_bounded("{}", None);
     }
@@ -851,6 +889,15 @@ fn arg_to_schema_json(arg: &clap::Arg) -> serde_json::Value {
     if let Some(l) = arg.get_long() {
         obj.insert("long".into(), serde_json::json!(format!("--{l}")));
     }
+    let aliases: Vec<String> = arg
+        .get_visible_aliases()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|a| format!("--{a}"))
+        .collect();
+    if !aliases.is_empty() {
+        obj.insert("aliases".into(), serde_json::json!(aliases));
+    }
     obj.insert("required".into(), serde_json::json!(arg.is_required_set()));
     let action = arg.get_action();
     let is_flag = matches!(
@@ -930,7 +977,14 @@ fn cli_schema_json() -> serde_json::Value {
         },
         "global_options": global_options,
         "commands": commands,
-        "help_topics": ["query", "json", "globs", "transforms", "exit-codes"],
+        "help_topics": ["python", "query", "json", "globs", "transforms", "exit-codes"],
+        "python_api": {
+            "module": "tfs",
+            "guide": "tfs help python",
+            "note": "Prefer `import tfs; with tfs.open(path) as arc: arc.read_columns(...)` over unpacking or parsing `tfs cat` CSV output in Python.",
+            "functions": ["open", "pack", "unpack", "verify", "list_codecs", "register_codec", "unregister_codec"],
+            "archive_methods": ["info", "list", "stat", "schema", "read_columns", "query", "query_with_stats", "read_text", "read_bytes", "head", "tail", "slice", "wc", "grep", "verify"]
+        },
         "error_codes": {
             "E_EXISTS": "Target already exists (pass --force / -f on unpack)",
             "E_CORRUPT": "CRC32, decompression, or SHA-256 integrity failure",
@@ -950,80 +1004,147 @@ fn cli_schema_json() -> serde_json::Value {
     })
 }
 
+fn normalize_help_topic(topic: &str) -> String {
+    let low = topic.to_ascii_lowercase();
+    match low.as_str() {
+        "py" | "tfs-py" | "python-api" => "python".to_string(),
+        _ => low,
+    }
+}
+
 fn help_topic_text(topic: &str) -> Option<&'static str> {
-    match topic {
-        "query" => Some(
-            "TOPIC: query (Structured CSV/TSV & JSONL Queries)\n\
-             \n\
-             Inspect schema in O(1) metadata-only mode:\n\
-               tfs schema data.csv.tfs\n\
-               tfs schema bundle.tfs:events/otel.jsonl --json\n\
-             \n\
-             Column/field-pruned queries:\n\
-               tfs query data.csv.tfs -s col1,col2 -w \"status == 500 and latency > 1500\" -f table\n\
-               tfs query data.csv.tfs -s 'city\\,state' -s zip_code --count\n\
-               tfs query otel.jsonl.tfs -s service,attrs.http.status -w \"attrs.http.status == 200\" -f jsonl\n\
-             \n\
-             --select rules:\n\
-               - Accepts comma-separated lists and/or repeatable `-s`/`--select`.\n\
-               - Escape literal commas in column names as `\\,` (e.g. `-s 'city\\,state,score'`).\n\
-             \n\
-             --where grammar:\n\
-               Operators: ==, !=, <, <=, >, >=, ~ (regex), contains, startswith, endswith, and, or, not, (...)\n\
-               Literals:  'str', \"str\", integers, floats, scientific notation (1e-3), true, false, null\n\
-               Fields:    bare identifiers, dotted nested JSONL paths (`attrs.http.status`), or backticks (`` `weird.col` ``).\n",
-        ),
-        "json" => Some(
-            "TOPIC: json (Machine-Readable JSON Output & Errors)\n\
-             \n\
-             Global `--json` emits a uniform top-level JSON object on stdout across all supported commands:\n\
-               codecs -> {\"codecs\": [...]}\n\
-               ls     -> {\"entries\": [...]}\n\
-               wc     -> {\"files\": [...], \"total\": {...}}\n\
-               head/tail/slice -> {\"lines\": [{\"line\": N, \"text\": \"...\"}, ...]}\n\
-               pack --per-file -> {\"archives\": [...]}\n\
-               verify (multi)  -> {\"ok\": bool, \"archives\": [...]}\n\
-               info (multi)    -> {\"archives\": [...]}\n\
-               query --count   -> {\"count\": N, \"stats\": {...}}\n\
-             \n\
-             Errors under `--json` are emitted on stderr as a single JSON object:\n\
-               {\"type\":\"error\",\"code\":\"E_...\",\"message\":\"...\",\"hint\":\"...\"}\n\
-             \n\
-             When `--max-bytes N` is smaller than the serialized JSON, stdout emits:\n\
-               {\"truncated\":true,\"full_bytes\":M}\n",
-        ),
-        "globs" => Some(
-            "TOPIC: globs (Archive Member Filtering)\n\
-             \n\
-             Use repeatable `-g, --glob <PATTERN>` on `ls`, `unpack`, `wc`, and `grep`:\n\
-               tfs ls -l bundle.tfs -g '*.csv' -g '*.jsonl'\n\
-               tfs grep -F ERROR bundle.tfs -g 'logs/**/*.log'\n\
-               tfs unpack bundle.tfs -g '**/run_1/*.csv' -o ./out\n\
-             \n\
-             Note: `-g/--glob` cannot be combined with explicit `archive.tfs:member` addressing.\n",
-        ),
-        "transforms" => Some(
-            "TOPIC: transforms (Format-Aware Reversible Transforms)\n\
-             \n\
-             Canonical names (identical in `--transform`, `tfs info`, and `tfs-py`):\n\
-               auto         Sniff content & pick best transform with >=2% adaptive raw fallback (default)\n\
-               raw          Bypass structural transforms; compress raw bytes directly\n\
-               tabular      RFC-4180 CSV/TSV columnar transform (enables column-pruned `tfs query`)\n\
-               jsonl        Schema-shape + per-key shredded JSONL transform (enables field-pruned `tfs query`)\n\
-               log_template CLP-style static template + variable columns (enables dict-pruned `tfs grep -F`)\n\
-               front_code   Prefix delta coding for sorted line lists\n",
-        ),
-        "exit-codes" => Some(
-            "TOPIC: exit-codes (Exit Status & Error Codes)\n\
-             \n\
-             Exit codes:\n\
-               0  Success (for `tfs grep`: at least one match found; also BrokenPipe on stdout)\n\
-               1  Runtime / verification / I/O error (for `tfs grep`: zero matches found)\n\
-               2  CLI argument parse error (for `tfs grep`: invalid regex or runtime error)\n\
-             \n\
-             Error codes (printed as `Error [E_...]` or JSON `\"code\"` on stderr):\n\
-               E_EXISTS, E_CORRUPT, E_NOT_FOUND, E_CODEC, E_FORMAT, E_QUERY, E_PERMISSION, E_IO, E_INVALID_ARGS\n",
-        ),
+    let norm = normalize_help_topic(topic);
+    match norm.as_str() {
+        "python" => Some(concat!(
+            "TOPIC: python (Direct Python API — Zero-Extraction Access via `import tfs`)\n",
+            "\n",
+            "Why use the Python API instead of unpacking `.tfs` or parsing `tfs cat` CSVs:\n",
+            "  - Zero disk extraction and zero shell subprocess/CSV re-parsing overhead.\n",
+            "  - GIL-releasing Rust decompression with true column/field I/O pruning.\n",
+            "  - Returns native Python types (int/float/str/bool/None) ready for pandas/polars.\n",
+            "\n",
+            "Setup / Import:\n",
+            "  import tfs\n",
+            "  # If running from a source checkout (staging `python/tfs.abi3.so`):\n",
+            "  #   bash python/build_ext.sh\n",
+            "  #   PYTHONPATH=<repo>/python python3 your_script.py\n",
+            "\n",
+            "1. Column-pruned CSV/TSV analytics (reads ONLY referenced columns):\n",
+            "  import tfs\n",
+            "  with tfs.open(\"metrics.csv.tfs\") as arc:\n",
+            "      print(arc.schema())  # O(1) metadata-only column & row inspection\n",
+            "      cols = arc.read_columns(\n",
+            "          columns=[\"region\", \"latency_ms\"],\n",
+            "          where=\"status_code == 500 and latency_ms > 1000\",\n",
+            "          limit=None,\n",
+            "      )\n",
+            "      # Load directly into pandas or polars without extracting a CSV:\n",
+            "      #   import pandas as pd; df = pd.DataFrame(cols)\n",
+            "      #   import polars as pl; df = pl.DataFrame(cols)\n",
+            "\n",
+            "2. Multi-file bundles (pass `member=` for any archive entry):\n",
+            "  with tfs.open(\"bundle.tfs\") as arc:\n",
+            "      csvs = arc.list(\"*.csv\")  # also supports kind='tabular', min_size=..., min_lines=...\n",
+            "      rows = arc.query(\"runs/run1.csv\", select=[\"id\", \"score\"], where=\"score >= 90\")\n",
+            "      cols = arc.read_columns(\"runs/run1.csv\", columns=[\"id\", \"score\"])\n",
+            "\n",
+            "3. JSONL field-pruned query, line slicing, grep, and raw reads:\n",
+            "  with tfs.open(\"events.jsonl.tfs\") as arc:\n",
+            "      res = arc.query_with_stats(select=[\"model\", \"tokens\"], where=\"type == 'RESPONSE'\")\n",
+            "      # res == {\"columns\": [...], \"rows\": [[...], ...], \"stats\": {\"blocks_read\": ..., ...}}\n",
+            "      first_20 = arc.head(20)         # [(line_no, text), ...]; or arc.head(member, 20)\n",
+            "      page     = arc.slice(100, 150)  # 1-based inclusive; or arc.slice(member, 100, 150)\n",
+            "      hits     = arc.grep(\"ERROR\", fixed_string=True, max_matches=20)\n",
+            "      text     = arc.read_text()      # or arc.read_bytes()\n",
+            "\n",
+            "4. Pack / Unpack (with CPU & memory resource limits) and custom Python codecs:\n",
+            "  tfs.pack(\"./data_dir\", \"data.tfs\", codec=\"zstd\", level=3, jobs=4, mem_budget=\"256M\", verify=True)\n",
+            "  tfs.unpack(\"data.tfs\", \"./out\", globs=[\"*.csv\"], jobs=4, mem_budget=\"256M\", force=False)\n",
+            "  tfs.verify(\"data.tfs\")\n",
+            "  tfs.list_codecs()\n",
+            "  tfs.register_codec(\"py-bz2\", compress=lambda b, lvl: ..., decompress=lambda b, n: ...)\n",
+            "\n",
+            "Archive methods summary:\n",
+            "  info(), verify(), list(glob=None, *, kind=None, min_size=None, max_size=None, min_lines=None, max_lines=None),\n",
+            "  stat(member=None), schema(member=None), read_columns(member=None, *, columns=None, where=None, limit=None),\n",
+            "  query(member=None, *, select=None, where=None, limit=None), query_with_stats(...),\n",
+            "  read_text(member=None, *, encoding='utf-8', errors='strict'), read_bytes(member=None),\n",
+            "  head(...), tail(...), slice(...), wc(member=None, *, globs=None, fast=False), grep(pattern, ...), close().\n",
+        )),
+        "query" => Some(concat!(
+            "TOPIC: query (Structured CSV/TSV & JSONL Queries)\n",
+            "\n",
+            "Inspect schema in O(1) metadata-only mode:\n",
+            "  tfs schema data.csv.tfs\n",
+            "  tfs schema bundle.tfs:events/otel.jsonl --json\n",
+            "\n",
+            "Column/field-pruned queries:\n",
+            "  tfs query data.csv.tfs -s col1,col2 -w \"status == 500 and latency > 1500\" -f table\n",
+            "  tfs query data.csv.tfs -s 'city\\,state' -s zip_code --count\n",
+            "  tfs query otel.jsonl.tfs -s service,attrs.http.status -w \"attrs.http.status == 200\" -f jsonl\n",
+            "\n",
+            "--select rules:\n",
+            "  - Accepts comma-separated lists and/or repeatable `-s`/`--select`.\n",
+            "  - Escape literal commas in column names as `\\,` (e.g. `-s 'city\\,state,score'`).\n",
+            "\n",
+            "--where grammar:\n",
+            "  Operators: ==, !=, <, <=, >, >=, ~ (regex), contains, startswith, endswith, and, or, not, (...)\n",
+            "  Literals:  'str', \"str\", integers, floats, scientific notation (1e-3), true, false, null\n",
+            "  Fields:    bare identifiers, dotted nested JSONL paths (`attrs.http.status`), or backticks (`` `weird.col` ``).\n",
+            "\n",
+            "Python tip: run `tfs help python` to read filtered columns directly via `arc.read_columns(...)`.\n",
+        )),
+        "json" => Some(concat!(
+            "TOPIC: json (Machine-Readable JSON Output & Errors)\n",
+            "\n",
+            "Global `--json` emits a uniform top-level JSON object on stdout across all supported commands:\n",
+            "  codecs -> {\"codecs\": [...]}\n",
+            "  ls     -> {\"entries\": [...]}\n",
+            "  wc     -> {\"files\": [...], \"total\": {...}}\n",
+            "  head/tail/slice -> {\"lines\": [{\"line\": N, \"text\": \"...\"}, ...]}\n",
+            "  pack --per-file -> {\"archives\": [...]}\n",
+            "  verify (multi)  -> {\"ok\": bool, \"archives\": [...]}\n",
+            "  info (multi)    -> {\"archives\": [...]}\n",
+            "  query --count   -> {\"count\": N, \"stats\": {...}}\n",
+            "\n",
+            "Errors under `--json` are emitted on stderr as a single JSON object:\n",
+            "  {\"type\":\"error\",\"code\":\"E_...\",\"message\":\"...\",\"hint\":\"...\"}\n",
+            "\n",
+            "When `--max-bytes N` is smaller than the serialized JSON, stdout emits:\n",
+            "  {\"truncated\":true,\"full_bytes\":M}\n",
+        )),
+        "globs" => Some(concat!(
+            "TOPIC: globs (Archive Member Filtering)\n",
+            "\n",
+            "Use repeatable `-g, --glob <PATTERN>` on `ls`, `unpack`, `wc`, and `grep`:\n",
+            "  tfs ls -l bundle.tfs -g '*.csv' -g '*.jsonl'\n",
+            "  tfs grep -F ERROR bundle.tfs -g 'logs/**/*.log'\n",
+            "  tfs unpack bundle.tfs -g '**/run_1/*.csv' -o ./out\n",
+            "\n",
+            "Note: `-g/--glob` cannot be combined with explicit `archive.tfs:member` addressing.\n",
+        )),
+        "transforms" => Some(concat!(
+            "TOPIC: transforms (Format-Aware Reversible Transforms)\n",
+            "\n",
+            "Canonical names (identical in `--transform`, `tfs info`, and `tfs-py`):\n",
+            "  auto         Sniff content & pick best transform with >=2% adaptive raw fallback (default)\n",
+            "  raw          Bypass structural transforms; compress raw bytes directly\n",
+            "  tabular      RFC-4180 CSV/TSV columnar transform (enables column-pruned `tfs query`)\n",
+            "  jsonl        Schema-shape + per-key shredded JSONL transform (enables field-pruned `tfs query`)\n",
+            "  log_template CLP-style static template + variable columns (enables dict-pruned `tfs grep -F`)\n",
+            "  front_code   Prefix delta coding for sorted line lists\n",
+        )),
+        "exit-codes" => Some(concat!(
+            "TOPIC: exit-codes (Exit Status & Error Codes)\n",
+            "\n",
+            "Exit codes:\n",
+            "  0  Success (for `tfs grep`: at least one match found; also BrokenPipe on stdout)\n",
+            "  1  Runtime / verification / I/O error (for `tfs grep`: zero matches found)\n",
+            "  2  CLI argument parse error (for `tfs grep`: invalid regex or runtime error)\n",
+            "\n",
+            "Error codes (printed as `Error [E_...]` or JSON `\"code\"` on stderr):\n",
+            "  E_EXISTS, E_CORRUPT, E_NOT_FOUND, E_CODEC, E_FORMAT, E_QUERY, E_PERMISSION, E_IO, E_INVALID_ARGS\n",
+        )),
         _ => None,
     }
 }
@@ -1031,7 +1152,13 @@ fn help_topic_text(topic: &str) -> Option<&'static str> {
 fn classify_error(err: &anyhow::Error) -> (&'static str, String, Option<&'static str>) {
     for cause in err.chain() {
         if let Some(te) = cause.downcast_ref::<TfsError>() {
-            return (te.code(), format!("{err:#}"), te.hint());
+            // Avoid `{err:#}` duplicating `TfsError::Io`'s inner `std::io::Error` source
+            let msg = if matches!(te, TfsError::Io(_)) {
+                te.to_string()
+            } else {
+                format!("{err:#}")
+            };
+            return (te.code(), msg, te.hint());
         }
         if let Some(ioe) = cause.downcast_ref::<io::Error>() {
             let (code, hint) = match ioe.kind() {
@@ -1052,22 +1179,42 @@ fn classify_error(err: &anyhow::Error) -> (&'static str, String, Option<&'static
             return (code, format!("{err:#}"), hint);
         }
     }
-    (
-        "E_INVALID_ARGS",
-        format!("{err:#}"),
-        Some("run 'tfs help --json' or 'tfs <command> --help' to inspect valid flags"),
-    )
+    let msg = format!("{err:#}");
+    let hint = if msg.contains("--per-file expects regular files") {
+        Some("omit --per-file to pack a directory tree into one archive: tfs pack <dir> -o <name>.tfs")
+    } else if msg.contains("--output <file.tfs> is required when packing multiple inputs") {
+        Some("pass -o <bundle.tfs> for one unified archive, or --per-file to write <file>.tfs per file")
+    } else if msg.contains("--json is not supported with `tfs cat`") {
+        Some("omit --json to stream raw bytes, or use `tfs head`/`tail`/`slice`/`query --json`")
+    } else if msg.contains("explicit archive member and --glob") {
+        Some("either target one member (`archive.tfs:path`) or filter the archive (`archive.tfs -g PATTERN`)")
+    } else if msg.contains("--lines") {
+        Some("pass 1-based inclusive line ranges such as `-L 1:50`, `-L 100:`, or `-L :25`")
+    } else if msg.contains("--jobs") || msg.contains("--mem-budget") || msg.contains("byte size") {
+        Some("pass e.g. `-j 4 --mem-budget 256M` (jobs >= 1, memory budget >= 1M)")
+    } else if msg.contains("unknown help topic") {
+        Some("valid topics: python, query, json, globs, transforms, exit-codes (or run `tfs help --json`)")
+    } else {
+        Some("run 'tfs help --json' or 'tfs <command> --help' to inspect valid flags")
+    };
+    ("E_INVALID_ARGS", msg, hint)
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let json_mode = cli.json;
     let is_grep = matches!(cli.command, Commands::Grep { .. });
+    let is_verify = matches!(cli.command, Commands::Verify { .. });
     match run(cli) {
         Ok(code) => code,
         Err(e) if is_broken_pipe(&e) => ExitCode::SUCCESS,
         Err(e) => {
-            let (code, msg, hint) = classify_error(&e);
+            let (code, msg, mut hint) = classify_error(&e);
+            if is_verify && code == "E_CORRUPT" {
+                hint = Some(
+                    "archive data is corrupted; restore from backup or inspect affected entries with 'tfs verify --json <archive>'",
+                );
+            }
             if json_mode {
                 let mut obj = serde_json::Map::new();
                 obj.insert("type".into(), serde_json::json!("error"));
@@ -1093,6 +1240,56 @@ fn main() -> ExitCode {
     }
 }
 
+fn plural(n: usize, singular: &str, plural: &str) -> String {
+    if n == 1 {
+        format!("{n} {singular}")
+    } else {
+        format!("{n} {plural}")
+    }
+}
+
+fn validate_jobs_arg(jobs: Option<usize>) -> Result<()> {
+    if let Some(n) = jobs {
+        if n == 0 {
+            bail!("--jobs must be >= 1 (omit --jobs to auto-detect CPU cores)");
+        }
+        let max_j = max_allowed_jobs();
+        if n > max_j {
+            bail!("--jobs ({n}) exceeds maximum allowed ({max_j}); omit --jobs to auto-detect CPU cores");
+        }
+    }
+    Ok(())
+}
+
+fn parse_mem_budget_arg(spec: Option<&str>) -> Result<Option<u64>> {
+    let Some(raw) = spec else {
+        return Ok(None);
+    };
+    let bytes = parse_byte_size(raw).map_err(|e| {
+        let detail = match e {
+            TfsError::InvalidFormat(m) => m,
+            other => other.to_string(),
+        };
+        anyhow::anyhow!("invalid --mem-budget '{raw}': {detail}")
+    })?;
+    if bytes < MIN_MEM_BUDGET_BYTES {
+        bail!(
+            "--mem-budget '{raw}' ({bytes} B) is too small; minimum is 1M ({MIN_MEM_BUDGET_BYTES} B)"
+        );
+    }
+    Ok(Some(bytes))
+}
+
+fn codec_cli_metadata(id: &str) -> (&'static str, Option<i32>, &'static str) {
+    match id {
+        "zstd" => ("-131072..=22", Some(3), "balanced default (trained dicts supported)"),
+        "lz4" => ("none", None, "ultra-fast compression & decompression"),
+        "xz" => ("0..=9", Some(6), "maximum archival ratio (higher CPU/RAM)"),
+        "store" => ("none", None, "uncompressed raw storage"),
+        _ => ("custom", None, "registered custom codec"),
+    }
+}
+
 fn run(cli: Cli) -> Result<ExitCode> {
     let registry = Arc::new(CodecRegistry::with_builtins());
 
@@ -1103,7 +1300,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 .into_iter()
                 .map(|id| {
                     let dict = registry.get(&id).map(|c| c.supports_dict()).unwrap_or(false);
-                    serde_json::json!({"id": id, "supports_dict": dict})
+                    let (level_range, default_level, desc) = codec_cli_metadata(&id);
+                    serde_json::json!({
+                        "id": id,
+                        "supports_dict": dict,
+                        "level_range": level_range,
+                        "default_level": default_level,
+                        "description": desc,
+                    })
                 })
                 .collect();
             if cli.json {
@@ -1112,13 +1316,22 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 let rows: Vec<Vec<String>> = list
                     .iter()
                     .map(|item| {
+                        let lvl = match item["default_level"].as_i64() {
+                            Some(d) => format!(
+                                "levels={} (default {d})",
+                                item["level_range"].as_str().unwrap_or("")
+                            ),
+                            None => format!("levels={}", item["level_range"].as_str().unwrap_or("")),
+                        };
                         vec![
                             item["id"].as_str().unwrap_or("").to_string(),
                             format!("dict={}", item["supports_dict"]),
+                            lvl,
+                            item["description"].as_str().unwrap_or("").to_string(),
                         ]
                     })
                     .collect();
-                let formatted = format_aligned_rows(&rows, &[false, false], "");
+                let formatted = format_aligned_rows(&rows, &[false, false, false, false], "");
                 write_text_bounded(&formatted, cli.max_bytes)?;
             }
         }
@@ -1137,6 +1350,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             chunk_size_kib,
             no_dict,
             verify,
+            jobs,
+            mem_budget,
         } => {
             if per_file && output.is_some() {
                 bail!("cannot combine --per-file with --output (-o)");
@@ -1157,6 +1372,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             if chunk_size_kib == 0 {
                 bail!("--chunk-size-kib must be >= 1");
             }
+            validate_jobs_arg(jobs)?;
+            let mem_budget_bytes = parse_mem_budget_arg(mem_budget.as_deref())?;
             let solid_block_size = block_size_kib
                 .checked_mul(1024)
                 .context("--block-size-kib overflows usize")?;
@@ -1180,6 +1397,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 large_chunk_size,
                 enable_dict: !no_dict,
                 verify_after_write: verify,
+                jobs,
+                mem_budget_bytes,
                 ..Default::default()
             };
 
@@ -1236,15 +1455,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     write_json_bounded(&serde_json::to_value(&sum)?, cli.max_bytes)?;
                 } else {
                     let msg = format!(
-                        "packed {} entries (dedup: {}) into {} | {} -> {} ({:.2}x) | {} blocks, {} dicts\n",
-                        sum.entries,
+                        "packed {} (dedup: {}) into {} | {} -> {} ({:.2}x) | {}, {}\n",
+                        plural(sum.entries, "entry", "entries"),
                         sum.dedup_entries,
                         sum.output_path,
                         fmt_bytes(sum.raw_bytes),
                         fmt_bytes(sum.archive_bytes),
                         sum.ratio,
-                        sum.blocks,
-                        sum.dicts
+                        plural(sum.blocks, "block", "blocks"),
+                        plural(sum.dicts, "dict", "dicts"),
                     );
                     write_text_bounded(&msg, cli.max_bytes)?;
                 }
@@ -1258,19 +1477,25 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     ),
                 };
                 let sum = pack_paths(&inputs, &out_path, registry, &opts)?;
+                if sum.entries == 0 && !cli.json {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "[tfs: warning: 0 regular files packed (symlinks and empty directories are skipped)]"
+                    );
+                }
                 if cli.json {
                     write_json_bounded(&serde_json::to_value(&sum)?, cli.max_bytes)?;
                 } else {
                     let msg = format!(
-                        "packed {} entries (dedup: {}) into {} | {} -> {} ({:.2}x) | {} blocks, {} dicts\n",
-                        sum.entries,
+                        "packed {} (dedup: {}) into {} | {} -> {} ({:.2}x) | {}, {}\n",
+                        plural(sum.entries, "entry", "entries"),
                         sum.dedup_entries,
                         sum.output_path,
                         fmt_bytes(sum.raw_bytes),
                         fmt_bytes(sum.archive_bytes),
                         sum.ratio,
-                        sum.blocks,
-                        sum.dicts
+                        plural(sum.blocks, "block", "blocks"),
+                        plural(sum.dicts, "dict", "dicts"),
                     );
                     write_text_bounded(&msg, cli.max_bytes)?;
                 }
@@ -1283,8 +1508,19 @@ fn run(cli: Cli) -> Result<ExitCode> {
             output,
             no_verify,
             force,
+            jobs,
+            mem_budget,
         } => {
+            validate_jobs_arg(jobs)?;
+            let mem_budget_bytes = parse_mem_budget_arg(mem_budget.as_deref())?;
             let (arc_path, member) = parse_target(&target);
+            let unpack_opts = UnpackOptions {
+                globs: glob_args.globs.clone(),
+                verify_sha256: !no_verify,
+                force,
+                jobs,
+                mem_budget_bytes,
+            };
             if let Some(ref m) = member {
                 if !glob_args.globs.is_empty() {
                     bail!("cannot specify both an explicit archive member and --glob (-g)");
@@ -1310,7 +1546,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                         }
                     }
                 };
-                let sum = unpack_entry_to_file(&arc, idx, &dest_file, !no_verify, force)?;
+                let sum = unpack_entry_to_file_configured(&arc, idx, &dest_file, &unpack_opts)?;
                 if cli.json {
                     write_json_bounded(&serde_json::to_value(&sum)?, cli.max_bytes)?;
                 } else {
@@ -1324,14 +1560,21 @@ fn run(cli: Cli) -> Result<ExitCode> {
             } else {
                 let dest_dir = output.unwrap_or_else(|| PathBuf::from("."));
                 let arc = Archive::open(&arc_path, registry)?;
-                let sum =
-                    unpack_archive_with_options(&arc, &dest_dir, &glob_args.globs, !no_verify, force)?;
+                let sum = unpack_archive_configured(&arc, &dest_dir, &unpack_opts)?;
+                if sum.files_extracted == 0 && !glob_args.globs.is_empty() && !cli.json {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "[tfs: 0 entries matched glob(s) {:?}; run `tfs ls {}` to inspect member paths]",
+                        glob_args.globs,
+                        arc_path.display()
+                    );
+                }
                 if cli.json {
                     write_json_bounded(&serde_json::to_value(&sum)?, cli.max_bytes)?;
                 } else {
                     let msg = format!(
-                        "unpacked {} files ({}) to {}\n",
-                        sum.files_extracted,
+                        "unpacked {} ({}) to {}\n",
+                        plural(sum.files_extracted, "file", "files"),
                         fmt_bytes(sum.bytes_extracted),
                         sum.dest_dir
                     );
@@ -1340,12 +1583,18 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
         }
 
-        Commands::Verify { archives } => {
+        Commands::Verify {
+            archives,
+            jobs,
+            mem_budget,
+        } => {
+            validate_jobs_arg(jobs)?;
+            let mem_budget_bytes = parse_mem_budget_arg(mem_budget.as_deref())?;
             if archives.len() == 1 {
                 let archive = &archives[0];
                 match Archive::open(archive, Arc::clone(&registry)) {
                     Ok(arc) => {
-                        let rep = arc.verify_detailed();
+                        let rep = arc.verify_detailed_with_budget(jobs, mem_budget_bytes)?;
                         if rep.ok {
                             if cli.json {
                                 let payload = serde_json::json!({
@@ -1406,7 +1655,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 for archive in &archives {
                     match Archive::open(archive, Arc::clone(&registry)) {
                         Ok(arc) => {
-                            let rep = arc.verify_detailed();
+                            let rep = arc.verify_detailed_with_budget(jobs, mem_budget_bytes)?;
                             if rep.ok {
                                 if cli.json {
                                     json_results.push(serde_json::json!({
@@ -1912,11 +2161,34 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 &arc,
                 idx,
                 &QueryOptions {
-                    select: parsed_select,
+                    select: parsed_select.clone(),
                     where_expr,
                     limit,
                 },
             )?;
+            if !parsed_select.is_empty() && !cli.json {
+                if let Ok(EntrySchema::Tabular { columns, .. }) = inspect_schema(&arc, idx) {
+                    let missing: Vec<&str> = parsed_select
+                        .iter()
+                        .filter(|s| !columns.iter().any(|c| c == *s))
+                        .map(String::as_str)
+                        .collect();
+                    if !missing.is_empty() {
+                        let preview: Vec<&str> = columns.iter().take(10).map(String::as_str).collect();
+                        let more = if columns.len() > 10 {
+                            format!(", ... (+{} more)", columns.len() - 10)
+                        } else {
+                            String::new()
+                        };
+                        let _ = writeln!(
+                            io::stderr(),
+                            "[tfs: warning: selected column(s) {:?} not found in schema (returned as null); available: {}{more}]",
+                            missing,
+                            preview.join(", ")
+                        );
+                    }
+                }
+            }
 
             if stats {
                 eprintln!(
@@ -2041,7 +2313,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 if let Some(ref t) = topic {
                     if let Some(txt) = help_topic_text(t) {
                         let payload = serde_json::json!({
-                            "topic": t,
+                            "topic": normalize_help_topic(t),
                             "content": txt,
                         });
                         write_json_bounded(&payload, cli.max_bytes)?;
@@ -2055,7 +2327,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     }) {
                         write_json_bounded(cmd_obj, cli.max_bytes)?;
                     } else {
-                        bail!("unknown help topic or command '{t}' (valid topics: query, json, globs, transforms, exit-codes)");
+                        bail!("unknown help topic or command '{t}' (valid topics: python, query, json, globs, transforms, exit-codes)");
                     }
                 } else {
                     write_json_bounded(&schema, cli.max_bytes)?;
@@ -2069,7 +2341,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                         let help_str = sc.render_long_help().to_string();
                         write_text_bounded(&help_str, cli.max_bytes)?;
                     } else {
-                        bail!("unknown help topic or command '{t}' (valid topics: query, json, globs, transforms, exit-codes)");
+                        bail!("unknown help topic or command '{t}' (valid topics: python, query, json, globs, transforms, exit-codes)");
                     }
                 }
             } else {

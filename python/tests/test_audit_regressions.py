@@ -157,6 +157,34 @@ class TestAuditRegressions(unittest.TestCase):
                 f"expected clean ValueError (exit 0), got rc={cp.returncode}, stderr={cp.stderr}",
             )
 
+    def test_r2_m2_mem_budget_u64_and_jobs_rejects_bool(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "a.txt"
+            src.write_text("hello world\n" * 100)
+            arc = Path(td) / "a.tfs"
+
+            # Valid u64 >= 2**63 must succeed (not raise TypeError)
+            s = tfs.pack(src, arc, mem_budget=2**63)
+            self.assertEqual(s["entries"], 1)
+
+            # Out-of-range integers must raise ValueError or OverflowError (NOT TypeError)
+            with self.assertRaises((ValueError, OverflowError)):
+                tfs.pack(src, Path(td) / "ov1.tfs", mem_budget=2**64)
+            with self.assertRaises(ValueError):
+                tfs.pack(src, Path(td) / "neg.tfs", mem_budget=-(2**70))
+            with self.assertRaises(ValueError):
+                tfs.pack(src, Path(td) / "frac_ov.tfs", mem_budget="18446744073709551616.0")
+
+            # bool must be rejected with TypeError for jobs on both pack & unpack
+            with self.assertRaises(TypeError):
+                tfs.pack(src, Path(td) / "b1.tfs", jobs=True)
+            with self.assertRaises(TypeError):
+                tfs.pack(src, Path(td) / "b2.tfs", jobs=False)
+            with self.assertRaises(TypeError):
+                tfs.unpack(arc, Path(td) / "u1", jobs=True)
+            with self.assertRaises(TypeError):
+                tfs.unpack(arc, Path(td) / "u2", jobs=False)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,22 +2,22 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use pyo3::exceptions::{
-    PyFileExistsError, PyKeyError, PyKeyboardInterrupt, PyRuntimeError, PySystemExit, PyTypeError,
-    PyValueError,
+    PyFileExistsError, PyKeyError, PyKeyboardInterrupt, PyOverflowError, PyRuntimeError,
+    PySystemExit, PyTypeError, PyValueError,
 };
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyList};
+use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyInt, PyList};
 use serde::Serialize;
 
 use tfs_core::container::pack_paths;
 use tfs_core::ops::{
     archive_info, find_entries, grep_archive, head_lines, slice_lines, tail_lines,
-    unpack_archive_with_options, wc_entries, FindFilter, GrepOptions,
+    unpack_archive_configured, wc_entries, FindFilter, GrepOptions, UnpackOptions,
 };
 use tfs_core::{
-    inspect_schema, query_entry, read_columns_ordered, Archive, ByteCodec, CodecOptions,
-    CodecRegistry, DetectedKind, PackOptions, QueryOptions, RoundtripMode, TfsError,
-    TransformPolicy,
+    inspect_schema, parse_byte_size, query_entry, read_columns_ordered, validate_jobs, Archive,
+    ByteCodec, CodecOptions, CodecRegistry, DetectedKind, PackOptions, QueryOptions, RoundtripMode,
+    TfsError, TransformPolicy, MIN_MEM_BUDGET_BYTES,
 };
 
 static GLOBAL_REGISTRY: OnceLock<Arc<CodecRegistry>> = OnceLock::new();
@@ -398,6 +398,59 @@ fn unregister_codec(codec_id: &str) -> PyResult<bool> {
     registry().unregister(codec_id).map_err(to_py_err)
 }
 
+fn extract_jobs(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<usize>> {
+    let Some(obj) = obj else {
+        return Ok(None);
+    };
+    if obj.is_instance_of::<PyBool>() || !obj.is_instance_of::<PyInt>() {
+        return Err(PyTypeError::new_err(
+            "jobs must be an int >= 1 (or None to auto-detect CPU cores)",
+        ));
+    }
+    if obj.lt(0)? {
+        return Err(PyValueError::new_err(
+            "jobs must be >= 1 (or None to auto-detect CPU cores)",
+        ));
+    }
+    let n = obj
+        .extract::<usize>()
+        .map_err(|_| PyOverflowError::new_err("jobs exceeds supported integer range"))?;
+    validate_jobs(Some(n)).map_err(to_py_err)?;
+    Ok(Some(n))
+}
+
+fn extract_mem_budget(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<u64>> {
+    let Some(obj) = obj else {
+        return Ok(None);
+    };
+    if obj.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(
+            "mem_budget must be an int (bytes) or size string like '256M' / '1G'",
+        ));
+    }
+    let bytes = if obj.is_instance_of::<PyInt>() {
+        if obj.lt(0)? {
+            return Err(PyValueError::new_err(format!(
+                "mem_budget must be >= 1 MiB ({MIN_MEM_BUDGET_BYTES} bytes)"
+            )));
+        }
+        obj.extract::<u64>()
+            .map_err(|_| PyOverflowError::new_err("mem_budget overflows 64-bit unsigned integer"))?
+    } else if let Ok(s) = obj.extract::<String>() {
+        parse_byte_size(&s).map_err(to_py_err)?
+    } else {
+        return Err(PyTypeError::new_err(
+            "mem_budget must be an int (bytes) or size string like '256M' / '1G'",
+        ));
+    };
+    if bytes < MIN_MEM_BUDGET_BYTES {
+        return Err(PyValueError::new_err(format!(
+            "mem_budget ({bytes} B) is too small; minimum is 1 MiB ({MIN_MEM_BUDGET_BYTES} B)"
+        )));
+    }
+    Ok(Some(bytes))
+}
+
 /// Pack one or more files or directories into a `.tfs` archive.
 #[pyfunction]
 #[pyo3(signature = (
@@ -413,6 +466,8 @@ fn unregister_codec(codec_id: &str) -> PyResult<bool> {
     chunk_size_kib = 4096,
     enable_dict = true,
     verify = false,
+    jobs = None,
+    mem_budget = None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn pack(
@@ -428,6 +483,8 @@ fn pack(
     chunk_size_kib: usize,
     enable_dict: bool,
     verify: bool,
+    jobs: Option<&Bound<'_, PyAny>>,
+    mem_budget: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
     let input_paths = extract_paths(inputs)?;
     if input_paths.is_empty() {
@@ -439,6 +496,8 @@ fn pack(
     if chunk_size_kib == 0 {
         return Err(PyValueError::new_err("chunk_size_kib must be >= 1"));
     }
+    let jobs = extract_jobs(jobs)?;
+    let mem_budget_bytes = extract_mem_budget(mem_budget)?;
     let solid_block_size = block_size_kib
         .checked_mul(1024)
         .ok_or_else(|| PyValueError::new_err("block_size_kib overflows usize"))?;
@@ -459,6 +518,8 @@ fn pack(
         large_chunk_size,
         enable_dict,
         verify_after_write: verify,
+        jobs,
+        mem_budget_bytes,
         ..Default::default()
     };
     let reg = registry();
@@ -472,7 +533,17 @@ fn pack(
 
 /// Unpack all or glob-filtered entries from a `.tfs` archive to `output`.
 #[pyfunction]
-#[pyo3(signature = (archive, output = PathBuf::from("."), *, globs = None, verify = true, force = false))]
+#[pyo3(signature = (
+    archive,
+    output = PathBuf::from("."),
+    *,
+    globs = None,
+    verify = true,
+    force = false,
+    jobs = None,
+    mem_budget = None,
+))]
+#[allow(clippy::too_many_arguments)]
 fn unpack(
     py: Python<'_>,
     archive: PathBuf,
@@ -480,14 +551,24 @@ fn unpack(
     globs: Option<Vec<String>>,
     verify: bool,
     force: bool,
+    jobs: Option<&Bound<'_, PyAny>>,
+    mem_budget: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
+    let jobs = extract_jobs(jobs)?;
+    let mem_budget_bytes = extract_mem_budget(mem_budget)?;
     let reg = registry();
-    let globs_v = globs.unwrap_or_default();
+    let unpack_opts = UnpackOptions {
+        globs: globs.unwrap_or_default(),
+        verify_sha256: verify,
+        force,
+        jobs,
+        mem_budget_bytes,
+    };
     clear_codec_pyerr();
     let summary = py
         .allow_threads(|| {
             let arc = Archive::open(&archive, reg)?;
-            unpack_archive_with_options(&arc, &output, &globs_v, verify, force)
+            unpack_archive_configured(&arc, &output, &unpack_opts)
         })
         .map_err(to_py_err)?;
     clear_codec_pyerr();
@@ -496,13 +577,28 @@ fn unpack(
 
 /// Verify CRC32 checksums and strict SHA-256 digests of a `.tfs` archive.
 #[pyfunction]
-fn verify(py: Python<'_>, archive: PathBuf) -> PyResult<Py<PyAny>> {
+#[pyo3(signature = (archive, *, jobs = None, mem_budget = None))]
+fn verify(
+    py: Python<'_>,
+    archive: PathBuf,
+    jobs: Option<&Bound<'_, PyAny>>,
+    mem_budget: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    let jobs = extract_jobs(jobs)?;
+    let mem_budget_bytes = extract_mem_budget(mem_budget)?;
     let reg = registry();
     clear_codec_pyerr();
     let report = py
         .allow_threads(|| {
             let arc = Archive::open(&archive, reg)?;
-            arc.verify()
+            let rep = arc.verify_detailed_with_budget(jobs, mem_budget_bytes)?;
+            if rep.ok {
+                Ok(rep)
+            } else {
+                Err(TfsError::Integrity(
+                    tfs_core::container::format_verify_issues(&rep.issues),
+                ))
+            }
         })
         .map_err(to_py_err)?;
     clear_codec_pyerr();
@@ -576,10 +672,29 @@ impl PyArchive {
     }
 
     /// Verify block CRC32 checksums and SHA-256 digests.
-    fn verify(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    #[pyo3(signature = (*, jobs = None, mem_budget = None))]
+    fn verify(
+        &self,
+        py: Python<'_>,
+        jobs: Option<&Bound<'_, PyAny>>,
+        mem_budget: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let jobs = extract_jobs(jobs)?;
+        let mem_budget_bytes = extract_mem_budget(mem_budget)?;
         let inner = self.get_inner()?;
         clear_codec_pyerr();
-        let rep = py.allow_threads(|| inner.verify()).map_err(to_py_err)?;
+        let rep = py
+            .allow_threads(|| {
+                let rep = inner.verify_detailed_with_budget(jobs, mem_budget_bytes)?;
+                if rep.ok {
+                    Ok(rep)
+                } else {
+                    Err(TfsError::Integrity(
+                        tfs_core::container::format_verify_issues(&rep.issues),
+                    ))
+                }
+            })
+            .map_err(to_py_err)?;
         clear_codec_pyerr();
         serialize_to_py(py, &rep)
     }

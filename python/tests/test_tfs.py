@@ -152,6 +152,39 @@ class TestTfsPythonBindings(unittest.TestCase):
                     self.assertGreater(r["output_tokens"], 850)
                     self.assertIn("session_id", r)
 
+    def test_pack_and_unpack_jobs_and_mem_budget(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            src = td / "data.csv"
+            lines = ["id,group,val\n"] + [f"{i},g{i % 5},{i * 3}\n" for i in range(4000)]
+            src.write_text("".join(lines), encoding="utf-8")
+
+            arc_zstd = td / "data_zstd.tfs"
+            s1 = tfs.pack(src, arc_zstd, codec="zstd", level=3, jobs=2, mem_budget="16M", verify=True)
+            self.assertEqual(s1["entries"], 1)
+
+            arc_xz = td / "data_xz.tfs"
+            s2 = tfs.pack(src, arc_xz, codec="xz", level=6, jobs=1, mem_budget=24 * 1024 * 1024, verify=True)
+            self.assertEqual(s2["entries"], 1)
+
+            out_dir = td / "restored"
+            u = tfs.unpack(arc_xz, out_dir, jobs=2, mem_budget="16M", force=True)
+            self.assertEqual(u["files_extracted"], 1)
+            self.assertEqual((out_dir / "data.csv").read_text(encoding="utf-8"), src.read_text(encoding="utf-8"))
+
+            v1 = tfs.verify(arc_xz, jobs=2, mem_budget="16M")
+            self.assertTrue(v1["ok"])
+            with tfs.open(arc_xz) as arc:
+                v2 = arc.verify(jobs=1, mem_budget="16M")
+                self.assertTrue(v2["ok"])
+
+            with self.assertRaises(ValueError):
+                tfs.pack(src, td / "bad1.tfs", jobs=0)
+            with self.assertRaises(ValueError):
+                tfs.pack(src, td / "bad2.tfs", mem_budget="512K")
+            with self.assertRaises(TypeError):
+                tfs.unpack(arc_zstd, td / "bad_out", mem_budget=True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
