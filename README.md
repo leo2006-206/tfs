@@ -22,6 +22,9 @@ Because structure and metadata live inside the archive's compressed EOF catalog,
   - `(kind, ext)` clustering into bounded 2 MB solid blocks (including post-transform coalescing for medium `raw` files up to 1 MB) + automatic `zstd` dictionary training when beneficial.
   - 4 MB line-aligned chunks for parallel compression, O(1) `head`/`tail`/`slice`, and random-access reads.
   - Per-block CRC32 checksums and per-entry SHA-256 integrity verification (`tfs verify`).
+- **Streaming Bounded-RAM Packing, Atomic Parallel Unpack & Resource Controls:**
+  - Bounded-memory streaming `pack`, atomic sibling-tempfile parallel `unpack`, and parallel `verify` controlled via `-j, --jobs <N>` (`--threads`) and `--mem-budget <SIZE>` (`--max-mem`, e.g. `128M`, `512MiB`, `2G`) in both CLI and Python (`jobs=`, `mem_budget=`).
+  - Cross-codec memory limits actively cap `xz` LZMA2 dictionary/decoder memory and `zstd` window/hash/chain logs and streaming decoder `window_log_max`.
 - **Pluggable `ByteCodec` Architecture:**
   - Built-in `zstd` (default), `lz4`, `xz`, and `store` (automatic `store` fallback for incompressible blocks).
   - Register custom compressors in Rust (`CodecRegistry`) or Python (`tfs.register_codec`).
@@ -29,9 +32,9 @@ Because structure and metadata live inside the archive's compressed EOF catalog,
   - `tfs schema`: O(1) metadata-only column/key & schema-shape inspection.
   - `tfs query --select ... --where ...`: True column/field I/O pruning (only decompresses referenced columns/keys).
   - `tfs cat <target> | <tool>`: Clean `BrokenPipe` handling (exit 0, silent stderr) for Unix pipelines (`rg`, `awk`, `jq`, `sed`).
-  - Agent-friendly `--json` and `--max-bytes` global flags across commands.
+  - Agent- & user-friendly `--json`, `--max-bytes`, structured `E_*` error hints, `tfs help --json`, and built-in topic guides (`tfs help python`, `tfs help query`, `tfs help inspect`, `tfs help pack`).
 - **Python Bindings (`tfs-py`):**
-  - PyO3 (`abi3-py310`) native extension with GIL-releasing operations, `Archive` context manager, columnar `read_columns(...)`, and `register_codec(...)`.
+  - PyO3 (`abi3-py310`) native extension with GIL-releasing operations, `Archive` context manager, columnar `read_columns(...)`, `jobs=`/`mem_budget=` resource controls, and `register_codec(...)`.
 
 ---
 
@@ -78,7 +81,7 @@ cargo build --release
 ./target/release/tfs --help
 ```
 
-Run the Rust unit + integration test suite (62 tests):
+Run the Rust unit + integration test suite (75 tests):
 
 ```bash
 cargo test
@@ -112,24 +115,29 @@ pg_dump mydb | tfs pack - -o backup.sql.tfs --name backup.sql
 # Pack a directory tree into one unified bundle (dedup + solid clustering + dicts)
 tfs pack ./sim_outputs -o sim_outputs.tfs
 
+# Pack with explicit CPU & RAM bounds (streaming bounded-RAM packing + cross-codec limits)
+tfs pack ./sim_outputs -o sim_outputs.tfs -j 4 --mem-budget 256M --verify
+
 # Compress each file 1-to-1 into <file>.tfs
 tfs pack a.log b.csv --per-file --codec lz4
 
-# Maximum ratio archival with xz-6, explicit transform, or opt-in semantic normalization
-tfs pack access.log -o access.log.tfs --codec xz --level 6 --transform log_template
+# Maximum ratio archival with xz-6 (with memory budget), explicit transform, or opt-in semantic normalization
+tfs pack access.log -o access.log.tfs --codec xz --level 6 --mem-budget 512M --transform log_template
 tfs pack metrics.csv -o metrics.sem.tfs --mode semantic
 
-# Verify block CRC32s and strict SHA-256 digests (supports multiple archives)
-tfs verify sim_outputs.tfs
+# Verify block CRC32s and strict SHA-256 digests (supports multiple archives and resource flags)
+tfs verify sim_outputs.tfs -j 4 --mem-budget 256M
 tfs verify *.tfs
 
-# Unpack entire archive, glob subset, or a single member to a chosen file path
-tfs unpack sim_outputs.tfs -o ./restored
+# Unpack entire archive (parallel, atomic), glob subset, or a single member to a chosen file path
+tfs unpack sim_outputs.tfs -o ./restored -j 4 --mem-budget 256M
 tfs unpack sim_outputs.tfs -g "**/run_1/*.csv" -o ./subset --force
 tfs unpack sim_outputs.tfs:logs/app.log -o ./latest.log
 
-# List registered compression codecs
+# List registered compression codecs, or view built-in CLI/Python guides
 tfs codecs
+tfs help python
+tfs help --json
 ```
 
 ### Zero-Extraction Shell Inspection
@@ -192,12 +200,22 @@ Supported `--where` operators: `==`, `!=`, `<`, `<=`, `>`, `>=`, `contains`, `st
 
 ## Python API Quickstart
 
+> Run `tfs help python` from the CLI at any time for copy-pasteable zero-extraction snippets (including pandas/polars workflows, bundle members, and the full `Archive` method summary).
+
 ```python
 import bz2
 import tfs
 
-# 1. Pack & verify
-summary = tfs.pack("saas_analytics.csv", "saas.tfs", codec="zstd", level=3, verify=True)
+# 1. Pack & verify (supports optional jobs= and mem_budget= on pack/unpack/verify)
+summary = tfs.pack(
+    "saas_analytics.csv",
+    "saas.tfs",
+    codec="zstd",
+    level=3,
+    jobs=4,
+    mem_budget="256M",
+    verify=True,
+)
 print(f"Compressed {summary['ratio']:.2f}x")
 
 # 2. Column-pruned analytics directly from the archive (GIL-releasing, zero extraction)
@@ -241,9 +259,8 @@ tfs.pack("notes.txt", "notes.bz2.tfs", codec="py-bz2", level=9, verify=True)
 
 ## Post-v1 Roadmap TODOs
 
-The `.tfs` v1 CBOR catalog already reserves fields (`seek_table`, `zone_maps`, `prev_footer_offset`) for clean, backwards-compatible extensions:
+The `.tfs` v1 CBOR catalog already reserves fields (`seek_table`, `zone_maps`, `prev_footer_offset`) for clean, backwards-compatible extensions (streaming bounded-RAM packing and cross-codec resource controls are already complete in v1):
 
-1. **TODO 1 — Streaming Bounded-RAM Packing (`writer.rs`):** Stream large chunks and compressed blocks directly to disk during `tfs pack` (under a configurable memory budget) rather than buffering all chunks/blocks in RAM before the final write pass, enabling multi-10 GB archives safely.
-2. **TODO 2 — Intra-Chunk `seek_table` & Column `zone_maps`:** Store line-offset checkpoints inside large chunks and per-chunk column `min`/`max` statistics in `ChunkDesc::zone_maps` so `tfs query --where` can skip entire 4 MB chunks without decompressing any blocks.
-3. **TODO 3 — Crash-Safe Streaming Append:** Support `tfs append` via copy-on-write EOF catalog updates chained through `Catalog::prev_footer_offset` so new files or log rotations append in O(new data) without rewriting existing blocks.
-4. **TODO 4 — Zero-Copy Arrow / DuckDB Integration in `tfs-py`:** Expose `to_arrow()` / PyCapsule Arrow Data Interface directly from decoded `tfs-core` columns so Polars, DuckDB, and PyArrow can scan `.tfs` archives without Python object materialization.
+1. **TODO 1 — Intra-Chunk `seek_table` & Column `zone_maps`:** Store line-offset checkpoints inside large chunks and per-chunk column `min`/`max` statistics in `ChunkDesc::zone_maps` so `tfs query --where` can skip entire 4 MB chunks without decompressing any blocks.
+2. **TODO 2 — Multi-Archive `grep` / `ls` & Crash-Safe Streaming Append:** Support multi-archive `tfs grep pat *.tfs` / `tfs ls *.tfs` and optional `tfs append` via copy-on-write EOF catalog updates chained through `Catalog::prev_footer_offset` so new files or log rotations append in O(new data) without rewriting existing blocks.
+3. **TODO 3 — Zero-Copy Arrow / DuckDB Integration in `tfs-py` & Fuzzy Column Suggestions:** Expose `to_arrow()` / PyCapsule Arrow Data Interface directly from decoded `tfs-core` columns so Polars, DuckDB, and PyArrow can scan `.tfs` archives without Python object materialization, and add fuzzy "did you mean?" column suggestions on `--where` unknown-column queries.

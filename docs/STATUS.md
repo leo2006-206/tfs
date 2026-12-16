@@ -1,6 +1,6 @@
 # Project Status — `tfs` (Text Files Saver)
 
-**Status:** All Milestones 1–6 and the full Adversarial Security, Bug & UX Audit Remediation (**48 / 48 issues resolved**, **72 / 72 automated tests passing** with zero warnings) are **complete, benchmarked, tested, and documented**.
+**Status:** All Milestones 1–6, Round 1 Adversarial Audit (**48 / 48 resolved**), Streaming Bounded-RAM Packing & Cross-Codec Resource Controls (`-j/--jobs`, `--mem-budget`), CLI UX Redesign + `tfs help python`, and Round 2 Independent Adversarial Audit (**20 / 20 resolved**) are **complete, benchmarked, tested (`87 / 87` automated tests passing with zero warnings), and documented**.
 
 ## Completed Milestones
 - **M1:** Prior-art research (`docs/RESEARCH.md`), Architecture spec (`docs/ARCHITECTURE.md`), Rust workspace + pluggable `ByteCodec` (`store`/`zstd`/`lz4`/`xz`/custom), 61.1 MB Tier A benchmark suite + baselines.
@@ -14,9 +14,13 @@
   - **Phase 2 (High `H1`–`H12`, `M7`, `M14`):** UTF-8 `--where` escapes, multi-chunk JSONL/CSV query & schema consistency, wide-row CSV header propagation, duplicate header safety, dotted JSONL key & backtick `--where` support, atomic tempfile pack with self-overwrite/output-in-dir guards, `tfs-py` API ergonomics & README quickstart parity + numeric CSV coercion.
   - **Phase 3 (Medium `M1`–`M15` + UX/Docs `U1`–`U10`):** Standard `grep` exit codes (`0`/`1`/`2`) + `-A`/`-B`/`-c`/`-v` + deduplicated `-C` context, UTF-8/JSON-safe `--max-bytes`, uniform `-g/--glob`, merged `ls`/`find`, canonical transform names, dynamic width-aligned CLI tables, `query` table cell sanitization + escaped-comma `--select` + `--count`, stdin packing (`tfs pack -`), single-member unpack (`tfs unpack a.tfs:m -o file`), multi-archive `verify`/`info`, `slice -L`, uniform top-level `--json` objects, multi-dir basename collision & `.` disambiguation, and synced `docs/ARCHITECTURE.md`.
   - **Phase 4 (Final Verification):** **62 / 62 Rust tests + 10 / 10 Python tests (72 / 72 total) 100% GREEN**, zero compiler warnings across release CLI & Python extension, and re-verified Tier A benchmarks (`bench/bench_m3.py`, `bench/bench_m4.py`) with zero ratio or latency regressions.
+- **Streaming Bounded-RAM Packing, Cross-Codec Resource Controls, CLI UX Redesign & Round 2 Audit (20 / 20 Resolved):**
+  - Added `-j/--jobs` (`--threads`) and `--mem-budget` (`--max-mem`) across `pack`, `unpack`, `verify` (CLI + Python `jobs=`/`mem_budget=`), cross-codec `xz`/`zstd`/`lz4`/`store` memory limits, streaming bounded-RAM `writer.rs`, and atomic parallel streaming `unpack`.
+  - Added `tfs help python` (with `help --json` discovery cues), context-aware `TfsError::hint()`, member typo suggestions, enriched `tfs codecs`, and non-fatal stderr warnings.
+  - Resolved **20 / 20** Round 2 independent adversarial audit findings (`1` Critical, `3` High, `9` Medium, `7` Low/UX) with red-first regression tests (`r2_*`).
+  - **Verification:** **75 / 75 Rust tests + 12 / 12 Python tests (87 / 87 total) 100% GREEN** with zero compiler warnings, and re-verified Tier A benchmarks (`bench/bench_m3.py`, `bench/bench_m4.py`) confirming zero ratio regression and faster pack times.
 
 ## Post-v1 Roadmap TODOs
-1. **Streaming bounded-RAM packing (`writer.rs`):** Stream chunks and compressed blocks directly to the output file (with a configurable memory budget) instead of buffering all large chunks/blocks in RAM before Step 7, enabling multi-10 GB archives safely.
-2. Intra-chunk `seek_table` + per-chunk column `zone_maps` (min/max predicate pushdown).
-3. Crash-safe streaming append via copy-on-write EOF catalog updates (`prev_footer_offset`).
-4. Zero-copy Arrow / DuckDB helpers in `tfs-py`.
+1. Intra-chunk `seek_table` + per-chunk column `zone_maps` (min/max predicate pushdown).
+2. Multi-archive `grep` / `ls` & crash-safe streaming append via copy-on-write EOF catalog updates (`prev_footer_offset`).
+3. Zero-copy Arrow / DuckDB helpers in `tfs-py` & fuzzy column suggestions on `E_QUERY`.

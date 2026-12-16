@@ -271,8 +271,10 @@ gemini/
 4. **Milestone 4 — Structured Query Engine (`schema` & `query`):** Column-pruned CSV/TSV and JSONL projection + filter AST evaluation + dictionary-pruned `grep`.
 5. **Milestone 5 — Python Bindings (`tfs-py`):** `PyO3`/`maturin` module including custom Python codec registration and columnar handoff.
 6. **Milestone 6 — Full Evaluation (Tier A + Tier B):** Head-to-head compression ratio, throughput, and query-latency benchmarks + tuning.
-7. **Post-v1 TODOs:**
-   - **TODO A — Streaming Bounded-RAM Packing (`writer.rs`):** Stream large chunks and compressed blocks directly to the output file under a configurable memory cap instead of buffering all chunks/blocks in RAM prior to writing (for safe multi-10 GB archives).
-   - **TODO B:** Intra-chunk seekable frame table (`frame_seek_table`) & column `zone_maps` for sub-chunk random access and predicate pushdown across any codec.
-   - **TODO C:** Crash-safe **streaming append** via copy-on-write EOF catalog updates (`prev_footer_offset`).
-   - **TODO D:** Zero-copy Arrow/DuckDB export helpers in `tfs-py`.
+7. **Post-M6 Hardening & Streaming Resource Controls (Completed):**
+   - Round 1 (`48/48`) and Round 2 (`20/20`) adversarial security, bug, and UX audits resolved with red-first automated regression tests (`87/87` Rust + Python tests passing).
+   - Streaming bounded-RAM packing (`writer.rs`), atomic parallel streaming unpacking (`ops/mod.rs`), cross-codec CPU/RAM limits (`-j/--jobs`, `--mem-budget`), and `tfs help python` / `tfs help --json` agent & user UX redesign.
+8. **Post-v1 TODOs:**
+   - **TODO A:** Intra-chunk seekable frame table (`frame_seek_table`) & column `zone_maps` for sub-chunk random access and predicate pushdown across any codec.
+   - **TODO B:** Multi-archive `grep` / `ls` & crash-safe **streaming append** via copy-on-write EOF catalog updates (`prev_footer_offset`).
+   - **TODO C:** Zero-copy Arrow/DuckDB export helpers in `tfs-py` & fuzzy column suggestions on `E_QUERY`.
