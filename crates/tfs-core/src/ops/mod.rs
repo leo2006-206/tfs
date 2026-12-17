@@ -540,10 +540,14 @@ fn extract_entry_streaming(
                     )));
                 }
             } else {
-                let covered = chunks
-                    .first()
-                    .and_then(|c| c.streams.first())
-                    .is_some_and(|s| arc.block_sha256(s.block_id).is_some());
+                let covered = matches!(
+                    chunks,
+                    [c] if c.transform == TransformKind::Raw
+                        && matches!(
+                            c.streams.as_slice(),
+                            [s] if arc.block_sha256(s.block_id).is_some() && s.len == entry.raw_size
+                        )
+                );
                 if !covered || data.len() as u64 != entry.raw_size {
                     return Err(TfsError::Integrity(format!(
                         "{}: block-level integrity slice check failed during unpack",

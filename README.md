@@ -2,7 +2,7 @@
 
 **Format-aware compression, archiving, and zero-extraction querying for text and structured data.**
 
-`tfs` packs single files or entire directory trees into a unified, self-contained `.tfs` archive with **strict byte-exact (SHA-256 verified) round-trip fidelity by default**. Instead of treating structured text as opaque bytes, `tfs` detects content structure (`CSV/TSV`, `JSONL`, `Log`, sorted lists, prose, binary), applies reversible format-aware transforms (`Tabular`, `Jsonl`, `LogTemplate`, `FrontCode`) guarded by an adaptive raw-fallback rule, and compresses streams through a **pluggable `ByteCodec` layer** (`zstd`, `lz4`, `xz`, `store`, or custom Rust/Python codecs).
+`tfs` packs single files or entire directory trees into a unified, self-contained `.tfs` archive with **strict byte-exact (SHA-256 verified) round-trip fidelity by default**. Instead of treating structured text as opaque bytes, `tfs` detects content structure (`CSV/TSV`, `JSON`, `JSONL`, `Log`, sorted lists, prose, binary), applies reversible format-aware transforms (`Tabular`, `JsonTree`, `Jsonl`, `LogTemplate`, `FrontCode`) guarded by a dual-path adaptive raw-fallback rule, and compresses streams through a **pluggable `ByteCodec` layer** (`zstd`, `lz4`, `xz`, `store`, or custom Rust/Python codecs).
 
 Because structure and metadata live inside the archive's compressed EOF catalog, you can inspect schemas in **O(1)** (~1–2 ms), run **column/field-pruned queries** without decompressing unused columns or huge JSONL text payloads, and use familiar Unix-style inspection commands (`ls`, `find`, `head`, `tail`, `slice`, `wc`, `grep`, `cat`) directly on compressed archives.
 
@@ -11,17 +11,19 @@ Because structure and metadata live inside the archive's compressed EOF catalog,
 ## Key Features
 
 - **Format-Aware Reversible Transforms (Byte-Exact by Default):**
-  - `tabular` (CSV/TSV): RFC-4180-aware parser, comment-preamble & EOL preservation, separate raw header storage, and per-column BtrBlocks-style encoders (`Const`, `Rle`, `IntDelta`, `IntRaw`, `FixedDecDelta`, `Dict`, `FrontCode`, split `Raw`).
+  - `tabular` (CSV/TSV): RFC-4180-aware parser, comment-preamble & EOL preservation, separate raw header storage, and per-column BtrBlocks-style encoders (`Const`, `Rle`, `IntDelta`, `IntRaw`, `FixedDecDelta`, `Dict`, `FrontCode`, `RawDelim`, `HexBinary` / `HexBinaryDelta`, cross-scale `HorizDiff` Corra, `zmij`-bijective `Float64` / `Float-Corra`, split `Raw`).
+  - `json` (`json_tree` / `JSHD`): Unified shape-collapsed, suffix-key JSON tree shredder for pretty-printed and minified `.json` files, including solid-block `JSHD` coalescing across medium JSON bundles.
   - `jsonl`: Structural schema-shape deduplication + typed per-key value streams + exact fallback lane for irregular formatting.
   - `log_template`: CLP-style static template + typed variable-column separation (`LogTemplate`) for access logs, structured app logs, and simulation frame logs.
   - `front_code`: Shared-prefix delta coding for sorted wordlists and coordinate dumps.
-  - **Adaptive Guardrail:** Every chunk compares transformed size against raw byte-codec compression and falls back to `raw` unless it wins by ≥2% (zero regression on prose, random binaries, or irregular transcripts).
+  - **Dual-Path `S3c` Adaptive Guardrail:** Stratified line sampling and post-transform probing compare transformed size against raw byte-codec compression and fall back to `raw` unless it wins cleanly (zero regression on prose, random binaries, or irregular transcripts).
   - **Opt-In `--mode semantic`:** Normalizes CRLF→LF, compacts JSONL whitespace, and canonicalizes floats while preserving fixed-decimal column scales.
-- **Unified Single-File & Multi-File `.tfs` v1 Container:**
+- **Unified Single-File & Multi-File `.tfs` Container with Columnar `TFSC` v1 Catalog:**
+  - Compact `TFSC` v1 columnar binary EOF catalog (front-coded paths, delta/RLE metadata, deterministic solid-block cursor prediction, lossless `dedup_of` hash elision).
   - SHA-256 exact file deduplication across directory trees.
-  - `(kind, ext)` clustering into bounded 2 MB solid blocks (including post-transform coalescing for medium `raw` files up to 1 MB) + automatic `zstd` dictionary training when beneficial.
+  - `(kind, ext)` clustering into bounded 2 MB solid blocks (including post-transform coalescing for medium `raw` and `json_tree` files up to 1 MB) + automatic `zstd` dictionary training when beneficial.
   - 4 MB line-aligned chunks for parallel compression, O(1) `head`/`tail`/`slice`, and random-access reads.
-  - Per-block CRC32 checksums and per-entry SHA-256 integrity verification (`tfs verify`).
+  - Per-block CRC32 checksums and per-entry SHA-256 integrity verification (`--integrity file`, default), plus opt-in `--integrity block` (256-bit SHA-256 per multi-file solid block for ultra-compact small-file swarms).
 - **Streaming Bounded-RAM Packing, Atomic Parallel Unpack & Resource Controls:**
   - Bounded-memory streaming `pack`, atomic sibling-tempfile parallel `unpack`, and parallel `verify` controlled via `-j, --jobs <N>` (`--threads`) and `--mem-budget <SIZE>` (`--max-mem`, e.g. `128M`, `512MiB`, `2G`) in both CLI and Python (`jobs=`, `mem_budget=`).
   - Cross-codec memory limits actively cap `xz` LZMA2 dictionary/decoder memory and `zstd` window/hash/chain logs and streaming decoder `window_log_max`.
@@ -32,7 +34,7 @@ Because structure and metadata live inside the archive's compressed EOF catalog,
   - `tfs schema`: O(1) metadata-only column/key & schema-shape inspection.
   - `tfs query --select ... --where ...`: True column/field I/O pruning (only decompresses referenced columns/keys).
   - `tfs cat <target> | <tool>`: Clean `BrokenPipe` handling (exit 0, silent stderr) for Unix pipelines (`rg`, `awk`, `jq`, `sed`).
-  - Agent- & user-friendly `--json`, `--max-bytes`, structured `E_*` error hints, `tfs help --json`, and built-in topic guides (`tfs help python`, `tfs help query`, `tfs help inspect`, `tfs help pack`).
+  - Agent- & user-friendly `--json`, `--max-bytes`, structured `E_*` error hints, `tfs help --json`, and built-in topic guides (`tfs help python`, `tfs help query`, `tfs help transforms`, `tfs help json`, `tfs help globs`, `tfs help exit-codes`, `tfs help pack`).
 - **Python Bindings (`tfs-py`):**
   - PyO3 (`abi3-py310`) native extension with GIL-releasing operations, `Archive` context manager, columnar `read_columns(...)`, `jobs=`/`mem_budget=` resource controls, and `register_codec(...)`.
 
@@ -81,7 +83,7 @@ cargo build --release
 ./target/release/tfs --help
 ```
 
-Run the Rust unit + integration test suite (75 tests):
+Run the Rust unit + integration test suite:
 
 ```bash
 cargo test
@@ -114,6 +116,12 @@ pg_dump mydb | tfs pack - -o backup.sql.tfs --name backup.sql
 
 # Pack a directory tree into one unified bundle (dedup + solid clustering + dicts)
 tfs pack ./sim_outputs -o sim_outputs.tfs
+
+# Ultra-compact small-file swarm with opt-in block-level SHA-256 integrity (TFSC Layer B)
+tfs pack ./small_swarm -o small_swarm.tfs --integrity block --verify
+
+# Pack a pretty-printed or minified JSON document with the unified JSHD tree shredder
+tfs pack catalog.json -o catalog.json.tfs --transform json --verify
 
 # Pack with explicit CPU & RAM bounds (streaming bounded-RAM packing + cross-codec limits)
 tfs pack ./sim_outputs -o sim_outputs.tfs -j 4 --mem-budget 256M --verify
@@ -206,12 +214,14 @@ Supported `--where` operators: `==`, `!=`, `<`, `<=`, `>`, `>=`, `contains`, `st
 import bz2
 import tfs
 
-# 1. Pack & verify (supports optional jobs= and mem_budget= on pack/unpack/verify)
+# 1. Pack & verify (supports transform="auto|raw|tabular|jsonl|json|log_template|front_code",
+#    integrity="file|block", and optional jobs= / mem_budget= on pack/unpack/verify)
 summary = tfs.pack(
     "saas_analytics.csv",
     "saas.tfs",
     codec="zstd",
     level=3,
+    integrity="file",
     jobs=4,
     mem_budget="256M",
     verify=True,
@@ -257,9 +267,9 @@ tfs.pack("notes.txt", "notes.bz2.tfs", codec="py-bz2", level=9, verify=True)
 
 ---
 
-## Post-v1 Roadmap TODOs
+## Post-v0.2 Roadmap TODOs
 
-The `.tfs` v1 CBOR catalog already reserves fields (`seek_table`, `zone_maps`, `prev_footer_offset`) for clean, backwards-compatible extensions (streaming bounded-RAM packing and cross-codec resource controls are already complete in v1):
+The `.tfs` `TFSC` v1 columnar catalog already reserves fields (`seek_table`, `zone_maps`, `prev_footer_offset`) for clean extensions (streaming bounded-RAM packing, cross-codec resource controls, `TFSC` columnar EOF catalogs, `JSHD` JSON tree shredding, and v2 column encoders are shipped in v0.2):
 
 1. **TODO 1 — Intra-Chunk `seek_table` & Column `zone_maps`:** Store line-offset checkpoints inside large chunks and per-chunk column `min`/`max` statistics in `ChunkDesc::zone_maps` so `tfs query --where` can skip entire 4 MB chunks without decompressing any blocks.
 2. **TODO 2 — Multi-Archive `grep` / `ls` & Crash-Safe Streaming Append:** Support multi-archive `tfs grep pat *.tfs` / `tfs ls *.tfs` and optional `tfs append` via copy-on-write EOF catalog updates chained through `Catalog::prev_footer_offset` so new files or log rotations append in O(new data) without rewriting existing blocks.

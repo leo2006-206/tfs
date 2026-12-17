@@ -94,8 +94,13 @@ pub fn sniff_content(sample: &[u8], path_hint: Option<&str>) -> DetectedKind {
         match serde_json::from_str::<serde_json::Value>(trimmed) {
             Ok(_) => return DetectedKind::Json,
             Err(e) if sample.len() >= 64 * 1024 && e.is_eof() => {
-                // Valid RFC 8259 prefix truncated strictly at the 64 KiB sniff window
-                // (JSONL yields a syntax error on trailing second object, never EOF!)
+                // Valid RFC 8259 prefix truncated strictly at the 64 KiB sniff window.
+                // Respect explicit `.jsonl` / `.ndjson` extensions when line 1 alone exceeds 64 KiB.
+                if trimmed.starts_with('{')
+                    && matches!(path_hint.and_then(ext_lower).as_deref(), Some("jsonl" | "ndjson"))
+                {
+                    return DetectedKind::Jsonl;
+                }
                 return DetectedKind::Json;
             }
             Err(_) => {}

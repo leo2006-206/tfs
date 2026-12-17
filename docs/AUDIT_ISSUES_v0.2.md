@@ -85,30 +85,30 @@
 
 ### High
 
-#### [ ] H1 — `tfs verify` Integrity Bypass: `Strict` `dedup_of` Entry Pointing to `Semantic` Target Never Verifies SHA-256
+#### [x] H1 — `tfs verify` Integrity Bypass: `Strict` `dedup_of` Entry Pointing to `Semantic` Target Never Verifies SHA-256
 - **Location:** `crates/tfs-core/src/container/reader.rs:763-818` (`verify_detailed_with_options`)
 - **Root Cause:** For `dedup_of` entries, `verify` only checks catalog metadata (`entry.raw_size == target.raw_size` and `entry.sha256 == target.sha256`), assuming `target` was SHA-256 verified. If `target` is `RoundtripMode::Semantic` (skipped SHA-256 check) while the alias is `RoundtripMode::Strict`, a forged/corrupt SHA-256 passes `tfs verify` (`ok: true`, rc 0) while `tfs unpack` fails with SHA-256 mismatch.
 - **Live Repro (Confirmed):** `tfs verify --json probe5_verify_bypass1.tfs` → `rc=0, {"ok": true}`; `tfs unpack probe5_verify_bypass1.tfs:b.txt` → `rc=1, E_CORRUPT: SHA-256 mismatch`.
 - **Fix Strategy:** In `verify_detailed_with_options`, when `entry.dedup_of == Some(target_u32)` and `entry.roundtrip_mode == RoundtripMode::Strict`: if `target.roundtrip_mode != RoundtripMode::Strict` (or simply fall through to actual chunk hash verification when `target.roundtrip_mode != RoundtripMode::Strict`), either reject mismatched `roundtrip_mode` or verify `target`'s chunks against `entry.sha256` & `entry.raw_size` (and if `!self.entry_has_sha256(idx)`, verify `target`'s block-SHA-256 slice coverage).
 
-#### [ ] H2 — `tfs verify` Integrity Bypass: `Semantic` Entry in `--integrity block` Mode Skips Slice Bounds Check
+#### [x] H2 — `tfs verify` Integrity Bypass: `Semantic` Entry in `--integrity block` Mode Skips Slice Bounds Check
 - **Location:** `crates/tfs-core/src/container/reader.rs:843-883` (`verify_detailed_with_options`)
 - **Root Cause:** When `!self.entry_has_sha256(idx)`, slice validation is guarded by `if entry.roundtrip_mode == RoundtripMode::Strict`, so `Semantic` entries with omitted SHA-256 skip slice-bounds checks completely.
 - **Live Repro (Confirmed):** Crafted `--integrity block` archive with `Semantic` entry `oob.txt` (`raw_size = 99999` on a 5-byte block): `tfs verify --json` → `rc=0, {"ok": true}`; `tfs cat` → `rc=1, stream slice out of block bounds`.
 - **Fix Strategy:** Remove the `if entry.roundtrip_mode == RoundtripMode::Strict` gate around `ok_slice` in `reader.rs:844` — every entry with `!self.entry_has_sha256(idx)` MUST always satisfy valid single-chunk Raw block-SHA-256 slice coverage (`sref.offset_in_block + sref.len <= b.raw_len`, `sref.len == entry.raw_size`, `block_sha256.contains_key(&sref.block_id)`).
 
-#### [ ] H3 — `unpack` Block-Integrity Check Only Inspects `c.streams.first()` (Defense-in-Depth Mismatch vs `verify`)
+#### [x] H3 — `unpack` Block-Integrity Check Only Inspects `c.streams.first()` (Defense-in-Depth Mismatch vs `verify`)
 - **Location:** `crates/tfs-core/src/ops/mod.rs:542-553` (`extract_entry_streaming`)
 - **Root Cause:** Checks only `chunks.first().and_then(|c| c.streams.first())` without enforcing `chunks.len() == 1 && c.transform == TransformKind::Raw && c.streams.len() == 1 && s.len == entry.raw_size`.
 - **Fix Strategy:** Match `reader.rs:845-858` strictly: `matches!(chunks, [c] if c.transform == TransformKind::Raw && matches!(c.streams.as_slice(), [s] if arc.block_sha256(s.block_id).is_some() && s.len == entry.raw_size))`.
 
-#### [ ] H4 — `sniff_content` Misclassifies `.jsonl` / `.ndjson` Files with First Line >64 KiB as `Json`
+#### [x] H4 — `sniff_content` Misclassifies `.jsonl` / `.ndjson` Files with First Line >64 KiB as `Json`
 - **Location:** `crates/tfs-core/src/sniff/mod.rs:74-102`
 - **Root Cause:** When line 1 of a `.jsonl` / `.ndjson` file is >64 KiB, Step 2 (`non_empty_lines.len() >= 2`) is skipped, and Step 3 sees `serde_json::from_str` return `e.is_eof()` on the 64 KiB prefix and returns `DetectedKind::Json` without checking `.jsonl` / `.ndjson` extension. This breaks `tfs query`, `tfs schema`, and `jsonl` transform.
 - **Live Repro (Confirmed):** 20-line `.jsonl` with 70 KiB line 1 → `by_kind: ["json"]`, `tfs query` fails with `E_QUERY: 'big_line1.jsonl' has kind 'json'`.
 - **Fix Strategy:** In `sniff/mod.rs:94-102`, before returning `DetectedKind::Json` on `e.is_eof()` (when `trimmed.starts_with('{')`), check if `path_hint.and_then(ext_lower)` is `"jsonl"` or `"ndjson"` — if so, return `DetectedKind::Jsonl`!
 
-#### [ ] H5 — Stale `README.md` Cites Broken `tfs help inspect` Command & Omits All v0.2 Features
+#### [x] H5 — Stale `README.md` Cites Broken `tfs help inspect` Command & Omits All v0.2 Features
 - **Location:** `README.md:5, 14, 24, 35, 84, 108-141, 205-242, 262`
 - **Details:**
   - Line 35 references `tfs help inspect`, which fails live (`rc=1`, `unknown help topic or command 'inspect'`). Replace with valid topics (`python`, `query`, `json`, `globs`, `transforms`, `exit-codes`).

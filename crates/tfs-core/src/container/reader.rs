@@ -814,16 +814,13 @@ impl Archive {
                         affected_entries: vec![entry.path.clone()],
                     });
                 }
-                return None;
-            }
-
-            // Skip entries whose backing block already failed above (already listed in affected_entries)
-            if entry
-                .chunks
-                .iter()
-                .any(|c| c.streams.iter().any(|s| bad_blocks.contains(&s.block_id)))
-            {
-                return None;
+                // Only skip re-hashing when the target itself was verified with Strict fidelity
+                // (or this alias is Semantic and doesn't require strict SHA-256 verification).
+                if entry.roundtrip_mode != RoundtripMode::Strict
+                    || target.roundtrip_mode == RoundtripMode::Strict
+                {
+                    return None;
+                }
             }
 
             let chunks = match self.entry_chunks(idx) {
@@ -840,44 +837,50 @@ impl Archive {
                 }
             };
 
+            // Skip entries whose backing block already failed above (already listed in affected_entries)
+            if chunks
+                .iter()
+                .any(|c| c.streams.iter().any(|s| bad_blocks.contains(&s.block_id)))
+            {
+                return None;
+            }
+
             if !self.entry_has_sha256(idx) {
-                if entry.roundtrip_mode == RoundtripMode::Strict {
-                    let ok_slice = if let [c] = chunks {
-                        if c.transform == TransformKind::Raw {
-                            if let [sref] = c.streams.as_slice() {
-                                self.integrity.block_sha256.contains_key(&sref.block_id)
-                                    && sref.len == entry.raw_size
-                                    && self
-                                        .catalog
-                                        .blocks
-                                        .get(sref.block_id as usize)
-                                        .is_some_and(|b| {
-                                            sref.offset_in_block
-                                                .checked_add(sref.len)
-                                                .is_some_and(|end| end <= b.raw_len)
-                                        })
-                            } else {
-                                false
-                            }
+                let ok_slice = if let [c] = chunks {
+                    if c.transform == TransformKind::Raw {
+                        if let [sref] = c.streams.as_slice() {
+                            self.integrity.block_sha256.contains_key(&sref.block_id)
+                                && sref.len == entry.raw_size
+                                && self
+                                    .catalog
+                                    .blocks
+                                    .get(sref.block_id as usize)
+                                    .is_some_and(|b| {
+                                        sref.offset_in_block
+                                            .checked_add(sref.len)
+                                            .is_some_and(|end| end <= b.raw_len)
+                                    })
                         } else {
                             false
                         }
                     } else {
                         false
-                    };
-                    if !ok_slice {
-                        return Some(VerifyIssue {
-                            kind: "entry".to_string(),
-                            id: Some(idx as u32),
-                            offset: None,
-                            len: Some(entry.raw_size),
-                            message: format!(
-                                "{}: omitted per-file SHA-256 without valid block-level SHA-256 slice coverage",
-                                entry.path
-                            ),
-                            affected_entries: vec![entry.path.clone()],
-                        });
                     }
+                } else {
+                    false
+                };
+                if !ok_slice {
+                    return Some(VerifyIssue {
+                        kind: "entry".to_string(),
+                        id: Some(idx as u32),
+                        offset: None,
+                        len: Some(entry.raw_size),
+                        message: format!(
+                            "{}: omitted per-file SHA-256 without valid block-level SHA-256 slice coverage",
+                            entry.path
+                        ),
+                        affected_entries: vec![entry.path.clone()],
+                    });
                 }
                 return None;
             }
