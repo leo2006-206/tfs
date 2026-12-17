@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "exp_005_nullable_f64_float"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "exp005"
+crate-type = ["cdylib"]
+
+[dependencies]
+zmij = "1.0.23"
+
+[profile.release]
+opt-level = 3
+lto = "thin"

@@ -3,6 +3,7 @@
 /python/*.so
 /research/**/*.so
 /research/**/target/
+/research/**/dev_data/
 /bench/datasets/
 /bench/results/*.tfs
 /bench/results/tmp/
