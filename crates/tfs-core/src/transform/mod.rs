@@ -1,5 +1,6 @@
 pub mod col_enc;
 pub mod frontcode;
+pub mod json_tree;
 pub mod jsonl;
 pub mod log_template;
 pub mod tabular;
@@ -15,6 +16,7 @@ pub enum TransformPolicy {
     Raw,
     Tabular,
     Jsonl,
+    JsonTree,
     LogTemplate,
     FrontCode,
 }
@@ -39,11 +41,13 @@ pub fn apply_transform(
         TransformPolicy::Raw => Ok(None),
         TransformPolicy::Tabular => tabular::encode_tabular(data, mode, known_tabular_header),
         TransformPolicy::Jsonl => jsonl::encode_jsonl(data, mode),
+        TransformPolicy::JsonTree => json_tree::encode_json_tree(data, mode),
         TransformPolicy::LogTemplate => log_template::encode_log_template(data),
         TransformPolicy::FrontCode => frontcode::encode_frontcode(data, true),
         TransformPolicy::Auto => match detected {
             DetectedKind::Tabular => tabular::encode_tabular(data, mode, known_tabular_header),
             DetectedKind::Jsonl => jsonl::encode_jsonl(data, mode),
+            DetectedKind::Json => json_tree::encode_json_tree(data, mode),
             DetectedKind::Log => {
                 if let Some(t) = log_template::encode_log_template(data)? {
                     return Ok(Some(t));
@@ -110,6 +114,14 @@ pub fn decode_transform_bounded(
             let meta = meta_cbor
                 .ok_or_else(|| TfsError::InvalidFormat("jsonl chunk missing meta".into()))?;
             jsonl::decode_jsonl_bounded(meta, streams, max_out_bytes)
+        }
+        TransformKind::JsonTree => {
+            let jshd_buf = streams
+                .iter()
+                .find(|(r, _)| *r == "jshd")
+                .map(|(_, b)| *b)
+                .ok_or_else(|| TfsError::InvalidFormat("json_tree chunk missing jshd stream".into()))?;
+            json_tree::decode_json_tree_bounded(jshd_buf, max_out_bytes)
         }
         TransformKind::LogTemplate => {
             let meta = meta_cbor

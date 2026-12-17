@@ -88,12 +88,17 @@ pub fn sniff_content(sample: &[u8], path_hint: Option<&str>) -> DetectedKind {
         }
     }
 
-    // 3. Single JSON document check
+    // 3. Single JSON document check (handles both pretty-printed and minified >64KB JSON without extension)
     let trimmed = text.trim_start();
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        // Either full sample parses as JSON or extension/structure strongly indicates pretty JSON
-        if serde_json::from_str::<serde_json::Value>(trimmed).is_ok() {
-            return DetectedKind::Json;
+        match serde_json::from_str::<serde_json::Value>(trimmed) {
+            Ok(_) => return DetectedKind::Json,
+            Err(e) if sample.len() >= 64 * 1024 && e.is_eof() => {
+                // Valid RFC 8259 prefix truncated strictly at the 64 KiB sniff window
+                // (JSONL yields a syntax error on trailing second object, never EOF!)
+                return DetectedKind::Json;
+            }
+            Err(_) => {}
         }
         if let Some(ext) = path_hint.and_then(ext_lower) {
             if ext == "json" {
@@ -260,5 +265,30 @@ mod tests {
     fn sniff_binary() {
         let data = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
         assert_eq!(sniff_content(data, Some("img.bin")), DetectedKind::Binary);
+    }
+
+    #[test]
+    fn sniff_large_minified_and_pretty_json_without_extension() {
+        let mut mini = String::from("{");
+        for i in 0..3000 {
+            if i > 0 {
+                mini.push(',');
+            }
+            mini.push_str(&format!("\"metric_{i:04}\":{{\"val\":{i},\"tag\":\"ok\"}}"));
+        }
+        mini.push('}');
+        assert!(mini.len() > 64 * 1024);
+        assert_eq!(sniff_content(mini.as_bytes(), Some("stdin")), DetectedKind::Json);
+
+        let mut pretty = String::from("{\n  \"items\": [\n");
+        for i in 0..2500 {
+            if i > 0 {
+                pretty.push_str(",\n");
+            }
+            pretty.push_str(&format!("    {{\"id\": {i}, \"label\": \"item_{i:04}\"}}"));
+        }
+        pretty.push_str("\n  ]\n}\n");
+        assert!(pretty.len() > 64 * 1024);
+        assert_eq!(sniff_content(pretty.as_bytes(), None), DetectedKind::Json);
     }
 }

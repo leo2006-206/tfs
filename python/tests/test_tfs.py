@@ -185,6 +185,60 @@ class TestTfsPythonBindings(unittest.TestCase):
             with self.assertRaises(TypeError):
                 tfs.unpack(arc_zstd, td / "bad_out", mem_budget=True)
 
+    def test_json_tree_and_block_integrity_mode(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            # 1. Single-document JSON with transform="json"
+            doc_path = td / "records.json"
+            items = [
+                {"id": i, "state": "open" if i % 2 else "closed", "tags": ["a", f"t{i%4}"]}
+                for i in range(400)
+            ]
+            import json
+            payload = json.dumps(items, indent=2) + "\n"
+            doc_path.write_text(payload, encoding="utf-8")
+
+            json_arc = td / "records.tfs"
+            tfs.pack(doc_path, json_arc, transform="json", verify=True)
+            with tfs.open(json_arc) as arc:
+                info = arc.info()
+                self.assertEqual(info["integrity_mode"], "file")
+                self.assertIn("json_tree", info["by_transform"])
+                self.assertEqual(arc.read_text(), payload)
+
+            # 2. Mixed tree with integrity="block"
+            tree = td / "tree"
+            (tree / "small").mkdir(parents=True)
+            for i in range(50):
+                (tree / "small" / f"f_{i:02d}.toml").write_text(
+                    f'[pkg]\nname = "p{i:02d}"\nver = "1.{i%5}.0"\n', encoding="utf-8"
+                )
+            big_csv = tree / "big.csv"
+            big_csv.write_text(
+                "id,v\n" + "".join(f"{i},{i*2}\n" for i in range(15000)),
+                encoding="utf-8",
+            )
+
+            arc_file = td / "tree_file.tfs"
+            arc_blk = td / "tree_block.tfs"
+            s_file = tfs.pack(tree, arc_file, integrity="file", verify=True)
+            s_blk = tfs.pack(tree, arc_blk, integrity="block", verify=True)
+            self.assertLess(s_blk["archive_bytes"], s_file["archive_bytes"])
+
+            with tfs.open(arc_blk) as arc:
+                self.assertEqual(arc.info()["integrity_mode"], "block")
+                self.assertIsNone(arc.stat("small/f_00.toml")["sha256"])
+                self.assertIsInstance(arc.stat("big.csv")["sha256"], str)
+                self.assertTrue(arc.verify()["ok"])
+
+            out_dir = td / "out_blk"
+            u = tfs.unpack(arc_blk, out_dir)
+            self.assertEqual(u["files_extracted"], 51)
+            self.assertEqual((out_dir / "big.csv").read_text(encoding="utf-8"), big_csv.read_text(encoding="utf-8"))
+
+            with self.assertRaises(ValueError):
+                tfs.pack(doc_path, td / "bad_integ.tfs", integrity="bogus")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

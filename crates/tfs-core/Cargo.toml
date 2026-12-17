@@ -19,3 +19,4 @@ regex.workspace = true
 rayon.workspace = true
 globset.workspace = true
 walkdir.workspace = true
+zmij.workspace = true

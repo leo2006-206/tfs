@@ -84,6 +84,7 @@ pub struct Archive {
     file: Mutex<File>,
     archive_size: u64,
     catalog: Catalog,
+    integrity: CatalogIntegrity,
     path_index: HashMap<String, usize>,
     registry: Arc<CodecRegistry>,
     dicts_cache: RwLock<HashMap<u32, Arc<Vec<u8>>>>,
@@ -149,18 +150,31 @@ impl Archive {
             )));
         }
 
-        let footer_codec_id = footer_codec_id_from_tag(trailer.footer_codec_tag)?;
-        let footer_codec = registry.get(footer_codec_id)?;
-        let cbor_raw = footer_codec.decompress(&fbytes, trailer.footer_raw_len as usize)?;
-        if cbor_raw.len() != trailer.footer_raw_len as usize {
-            return Err(TfsError::Integrity(format!(
-                "footer raw_len mismatch (expected {}, got {})",
-                trailer.footer_raw_len,
-                cbor_raw.len()
-            )));
-        }
-        let catalog: Catalog = ciborium::from_reader(cbor_raw.as_slice())
-            .map_err(|e| TfsError::InvalidFormat(format!("catalog CBOR decode failed: {e}")))?;
+        let (catalog, integrity) = if trailer.footer_codec_tag == FOOTER_CODEC_STORE
+            && fbytes.starts_with(&TFSC_MAGIC)
+        {
+            crate::container::tfsc::decode_footer_envelope(
+                &fbytes,
+                &registry,
+                MAX_FOOTER_RAW_BYTES,
+            )?
+        } else {
+            let footer_codec_id = footer_codec_id_from_tag(trailer.footer_codec_tag)?;
+            let footer_codec = registry.get(footer_codec_id)?;
+            let cbor_raw = footer_codec.decompress(&fbytes, trailer.footer_raw_len as usize)?;
+            if cbor_raw.len() != trailer.footer_raw_len as usize {
+                return Err(TfsError::Integrity(format!(
+                    "footer raw_len mismatch (expected {}, got {})",
+                    trailer.footer_raw_len,
+                    cbor_raw.len()
+                )));
+            }
+            let catalog: Catalog = ciborium::from_reader(cbor_raw.as_slice()).map_err(|e| {
+                TfsError::InvalidFormat(format!("catalog CBOR decode failed: {e}"))
+            })?;
+            let integrity = CatalogIntegrity::file_default(catalog.entries.len());
+            (catalog, integrity)
+        };
 
         if catalog.format_version != FORMAT_VERSION {
             return Err(TfsError::InvalidFormat(format!(
@@ -211,6 +225,7 @@ impl Archive {
             file: Mutex::new(f),
             archive_size,
             catalog,
+            integrity,
             path_index,
             registry,
             dicts_cache: RwLock::new(HashMap::new()),
@@ -243,6 +258,23 @@ impl Archive {
 
     pub fn catalog(&self) -> &Catalog {
         &self.catalog
+    }
+
+    pub fn integrity_mode(&self) -> IntegrityMode {
+        self.integrity.mode
+    }
+
+    pub fn entry_has_sha256(&self, idx: usize) -> bool {
+        !self
+            .integrity
+            .entry_sha256_omitted
+            .get(idx)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub fn block_sha256(&self, block_id: u32) -> Option<&[u8; 32]> {
+        self.integrity.block_sha256.get(&block_id)
     }
 
     pub fn registry(&self) -> &Arc<CodecRegistry> {
@@ -460,6 +492,19 @@ impl Archive {
                 desc.raw_len,
                 raw.len()
             )));
+        }
+
+        if let Some(expected_sha) = self.integrity.block_sha256.get(&block_id) {
+            let mut hasher = Sha256::new();
+            hasher.update(&raw);
+            let got: [u8; 32] = hasher.finalize().into();
+            if &got != expected_sha {
+                return Err(TfsError::Integrity(format!(
+                    "block {block_id} SHA-256 mismatch (expected {}, got {})",
+                    sha256_hex(expected_sha),
+                    sha256_hex(&got)
+                )));
+            }
         }
 
         let arc = Arc::new(raw);
@@ -747,8 +792,15 @@ impl Archive {
                         affected_entries: vec![entry.path.clone()],
                     });
                 }
+                let sha_mismatch = if self.entry_has_sha256(idx) != self.entry_has_sha256(tidx) {
+                    true
+                } else if self.entry_has_sha256(idx) {
+                    entry.sha256 != target.sha256
+                } else {
+                    false
+                };
                 if entry.roundtrip_mode == RoundtripMode::Strict
-                    && (entry.raw_size != target.raw_size || entry.sha256 != target.sha256)
+                    && (entry.raw_size != target.raw_size || sha_mismatch)
                 {
                     return Some(VerifyIssue {
                         kind: "entry".to_string(),
@@ -787,6 +839,48 @@ impl Archive {
                     });
                 }
             };
+
+            if !self.entry_has_sha256(idx) {
+                if entry.roundtrip_mode == RoundtripMode::Strict {
+                    let ok_slice = if let [c] = chunks {
+                        if c.transform == TransformKind::Raw {
+                            if let [sref] = c.streams.as_slice() {
+                                self.integrity.block_sha256.contains_key(&sref.block_id)
+                                    && sref.len == entry.raw_size
+                                    && self
+                                        .catalog
+                                        .blocks
+                                        .get(sref.block_id as usize)
+                                        .is_some_and(|b| {
+                                            sref.offset_in_block
+                                                .checked_add(sref.len)
+                                                .is_some_and(|end| end <= b.raw_len)
+                                        })
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !ok_slice {
+                        return Some(VerifyIssue {
+                            kind: "entry".to_string(),
+                            id: Some(idx as u32),
+                            offset: None,
+                            len: Some(entry.raw_size),
+                            message: format!(
+                                "{}: omitted per-file SHA-256 without valid block-level SHA-256 slice coverage",
+                                entry.path
+                            ),
+                            affected_entries: vec![entry.path.clone()],
+                        });
+                    }
+                }
+                return None;
+            }
 
             let mut hasher = Sha256::new();
             let mut total_bytes = 0u64;

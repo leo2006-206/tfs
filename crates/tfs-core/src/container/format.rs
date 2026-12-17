@@ -6,6 +6,8 @@ use crate::sniff::DetectedKind;
 
 pub const HEADER_MAGIC: [u8; 4] = *b"TFS1";
 pub const TRAILER_MAGIC: [u8; 4] = *b"1SFT";
+pub const TFSC_MAGIC: [u8; 4] = *b"TFSC";
+pub const TFSC_VERSION: u8 = 1;
 pub const FORMAT_VERSION: u16 = 1;
 pub const HEADER_LEN: usize = 16;
 pub const TRAILER_LEN: usize = 32;
@@ -44,12 +46,54 @@ pub enum RoundtripMode {
     Semantic,
 }
 
+/// Cryptographic integrity granularity for the archive EOF catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntegrityMode {
+    /// Default (Layer A): Full 256-bit SHA-256 stored for every unique file.
+    #[default]
+    File,
+    /// Opt-in (Layer B): Multi-file solid blocks store a 256-bit SHA-256 per block
+    /// instead of per tiny file; single-file and multi-block files keep per-file SHA-256.
+    Block,
+}
+
+impl IntegrityMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Block => "block",
+        }
+    }
+}
+
+/// Runtime integrity side-table decoded alongside `Catalog` from a `TFSC` or CBOR footer.
+#[derive(Debug, Clone)]
+pub struct CatalogIntegrity {
+    pub mode: IntegrityMode,
+    /// Uncompressed-payload 256-bit SHA-256 digests for multi-file solid blocks (`block_id -> sha256`).
+    pub block_sha256: std::collections::HashMap<u32, [u8; 32]>,
+    /// Per-entry flag: `true` if `entry.sha256` was omitted because the entry is covered by `block_sha256`.
+    pub entry_sha256_omitted: Vec<bool>,
+}
+
+impl CatalogIntegrity {
+    pub fn file_default(num_entries: usize) -> Self {
+        Self {
+            mode: IntegrityMode::File,
+            block_sha256: std::collections::HashMap::new(),
+            entry_sha256_omitted: vec![false; num_entries],
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransformKind {
     Raw,
     Tabular,
     Jsonl,
+    JsonTree,
     LogTemplate,
     FrontCode,
 }
@@ -60,6 +104,7 @@ impl TransformKind {
             Self::Raw => "raw",
             Self::Tabular => "tabular",
             Self::Jsonl => "jsonl",
+            Self::JsonTree => "json_tree",
             Self::LogTemplate => "log_template",
             Self::FrontCode => "front_code",
         }

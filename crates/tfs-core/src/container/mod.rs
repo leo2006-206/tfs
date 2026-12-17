@@ -1,10 +1,11 @@
 pub mod format;
 pub mod reader;
+pub mod tfsc;
 pub mod writer;
 
 pub use format::{
-    BlockDesc, Catalog, ChunkDesc, DictDesc, EntryDesc, RoundtripMode, StreamRef, TransformKind,
-    sha256_hex,
+    BlockDesc, Catalog, CatalogIntegrity, ChunkDesc, DictDesc, EntryDesc, IntegrityMode,
+    RoundtripMode, StreamRef, TransformKind, sha256_hex,
 };
 pub use reader::{format_verify_issues, Archive, VerifyIssue, VerifyReport};
 pub use writer::{

@@ -16,8 +16,8 @@ use tfs_core::ops::{
 };
 use tfs_core::{
     inspect_schema, max_allowed_jobs, parse_byte_size, query_entry, Archive, CodecOptions,
-    CodecRegistry, DetectedKind, EntrySchema, MemoryInput, PackOptions, QueryOptions,
-    RoundtripMode, TfsError, TransformPolicy, MIN_MEM_BUDGET_BYTES,
+    CodecRegistry, DetectedKind, EntrySchema, IntegrityMode, MemoryInput, PackOptions,
+    QueryOptions, RoundtripMode, TfsError, TransformPolicy, MIN_MEM_BUDGET_BYTES,
 };
 
 #[derive(Parser)]
@@ -55,11 +55,30 @@ enum CliMode {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum CliIntegrity {
+    /// Store full 256-bit SHA-256 per unique file (default)
+    File,
+    /// Store 256-bit SHA-256 per multi-file solid block (compact catalog for huge tiny-file trees)
+    Block,
+}
+
+impl From<CliIntegrity> for IntegrityMode {
+    fn from(m: CliIntegrity) -> Self {
+        match m {
+            CliIntegrity::File => IntegrityMode::File,
+            CliIntegrity::Block => IntegrityMode::Block,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum CliTransform {
     Auto,
     Raw,
     Tabular,
     Jsonl,
+    #[value(name = "json", alias = "json_tree")]
+    JsonTree,
     #[value(name = "log_template")]
     LogTemplate,
     #[value(name = "front_code")]
@@ -80,6 +99,7 @@ impl From<CliTransform> for TransformPolicy {
             CliTransform::Raw => TransformPolicy::Raw,
             CliTransform::Tabular => TransformPolicy::Tabular,
             CliTransform::Jsonl => TransformPolicy::Jsonl,
+            CliTransform::JsonTree => TransformPolicy::JsonTree,
             CliTransform::LogTemplate => TransformPolicy::LogTemplate,
             CliTransform::FrontCode => TransformPolicy::FrontCode,
         }
@@ -152,6 +172,10 @@ enum Commands {
         /// Round-trip mode: strict (byte-exact SHA-256) or semantic
         #[arg(long, value_enum, default_value = "strict")]
         mode: CliMode,
+
+        /// Integrity hash granularity: file (per-file 256-bit SHA-256, default) or block (per-solid-block 256-bit SHA-256 for multi-file clusters)
+        #[arg(long, value_enum, default_value = "file")]
+        integrity: CliIntegrity,
 
         /// Reversible preprocessing transform policy
         #[arg(long, value_enum, default_value = "auto")]
@@ -683,8 +707,11 @@ fn render_archive_info(info: &ArchiveInfo) -> String {
     let _ = writeln!(buf, "Archive:  {}", info.path);
     let _ = writeln!(
         buf,
-        "Format:   v{} ({}) | default codec: {}",
-        info.format_version, info.creator, info.default_codec
+        "Format:   v{} ({}) | default codec: {} | integrity: {}",
+        info.format_version,
+        info.creator,
+        info.default_codec,
+        info.integrity_mode.as_str()
     );
     let _ = writeln!(
         buf,
@@ -1058,7 +1085,8 @@ fn help_topic_text(topic: &str) -> Option<&'static str> {
             "      text     = arc.read_text()      # or arc.read_bytes()\n",
             "\n",
             "4. Pack / Unpack (with CPU & memory resource limits) and custom Python codecs:\n",
-            "  tfs.pack(\"./data_dir\", \"data.tfs\", codec=\"zstd\", level=3, jobs=4, mem_budget=\"256M\", verify=True)\n",
+            "  tfs.pack(\"./data_dir\", \"data.tfs\", codec=\"zstd\", level=3, integrity=\"file\", jobs=4, mem_budget=\"256M\", verify=True)\n",
+            "  # Optional: integrity=\"block\" (per-solid-block SHA-256 for tiny-file trees) or transform=\"json\"\n",
             "  tfs.unpack(\"data.tfs\", \"./out\", globs=[\"*.csv\"], jobs=4, mem_budget=\"256M\", force=False)\n",
             "  tfs.verify(\"data.tfs\")\n",
             "  tfs.list_codecs()\n",
@@ -1131,6 +1159,7 @@ fn help_topic_text(topic: &str) -> Option<&'static str> {
             "  raw          Bypass structural transforms; compress raw bytes directly\n",
             "  tabular      RFC-4180 CSV/TSV columnar transform (enables column-pruned `tfs query`)\n",
             "  jsonl        Schema-shape + per-key shredded JSONL transform (enables field-pruned `tfs query`)\n",
+            "  json         Unified shape-collapsed + dynamic-key single-document JSON tree shredder (`json_tree`)\n",
             "  log_template CLP-style static template + variable columns (enables dict-pruned `tfs grep -F`)\n",
             "  front_code   Prefix delta coding for sorted line lists\n",
         )),
@@ -1344,6 +1373,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             codec,
             level,
             mode,
+            integrity,
             transform,
             prefer_queryable,
             block_size_kib,
@@ -1391,6 +1421,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     CliMode::Strict => RoundtripMode::Strict,
                     CliMode::Semantic => RoundtripMode::Semantic,
                 },
+                integrity_mode: integrity.into(),
                 transform_policy: transform.into(),
                 prefer_queryable,
                 solid_block_size,

@@ -7,7 +7,10 @@ use crate::error::{Result, TfsError};
 use crate::query::expr::{split_field_path, Expr, FieldVal};
 use crate::query::schema::{parse_csv_line_simple, sniff_raw_csv_header};
 use crate::sniff::DetectedKind;
-use crate::transform::col_enc::{decode_column, read_varint, DecodedColumn};
+use crate::transform::col_enc::{
+    column_ref_dependency, decode_column, decode_column_subset_bounded, read_varint, DecodedColumn,
+    MAX_COL_DATA_BYTES,
+};
 use crate::transform::jsonl::parse_jsonl_meta;
 use crate::transform::tabular::{parse_csv_rows, parse_tabular_meta, strip_comment_preamble};
 
@@ -296,13 +299,19 @@ fn query_tabular(
                 }
             }
 
-            if needed.len() < meta.col_names.len() {
-                any_pruned = true;
-            }
-
-            // Read & decode ONLY the needed columns!
-            let mut decoded: HashMap<usize, DecodedColumn> = HashMap::with_capacity(needed.len());
-            for &c_idx in &needed {
+            // Read ONLY needed columns + any transitive `ref_col` dependencies (HorizDiff / Float-Corra)!
+            let mut raw_cols: HashMap<usize, Vec<u8>> = HashMap::with_capacity(needed.len());
+            let mut pending: Vec<usize> = needed.iter().copied().collect();
+            while let Some(c_idx) = pending.pop() {
+                if raw_cols.contains_key(&c_idx) {
+                    continue;
+                }
+                if c_idx >= meta.col_names.len() {
+                    return Err(TfsError::InvalidFormat(format!(
+                        "column dependency index {c_idx} out of bounds ({})",
+                        meta.col_names.len()
+                    )));
+                }
                 let role = format!("col:{c_idx}");
                 let sref = chunk
                     .streams
@@ -311,8 +320,18 @@ fn query_tabular(
                     .ok_or_else(|| TfsError::InvalidFormat(format!("missing stream {role}")))?;
                 blocks_read_set.insert(sref.block_id);
                 let raw_col = arc.read_stream_bytes(sref)?;
-                decoded.insert(c_idx, decode_column(&raw_col)?);
+                if let Some(ref_idx) = column_ref_dependency(&raw_col)? {
+                    if !raw_cols.contains_key(&ref_idx) {
+                        pending.push(ref_idx);
+                    }
+                }
+                raw_cols.insert(c_idx, raw_col);
             }
+            if raw_cols.len() < meta.col_names.len() {
+                any_pruned = true;
+            }
+            let requested: Vec<usize> = needed.iter().copied().collect();
+            let decoded = decode_column_subset_bounded(&raw_cols, &requested, MAX_COL_DATA_BYTES)?;
 
             let ragged_set: HashSet<usize> = meta.ragged_rows.iter().map(|(r, _)| *r).collect();
             let mut normal_idx = 0usize;

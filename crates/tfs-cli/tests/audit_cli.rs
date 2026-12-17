@@ -2282,6 +2282,106 @@ fn r2_m1_m6_m7_byte_size_overflow_error_codes_and_no_duplicate_errors() {
     let _ = fs::remove_dir_all(&td);
 }
 
+#[test]
+fn v2_cli_integrity_block_and_transform_json() {
+    let td = temp_dir("v2_cli");
+    let tree = td.join("swarm");
+    fs::create_dir_all(&tree).unwrap();
+    for i in 0..40usize {
+        fs::write(
+            tree.join(format!("mod_{i:02}.toml")),
+            format!("[crate]\nname = \"m{i:02}\"\nver = \"0.1.{}\"\n", i % 5),
+        )
+        .unwrap();
+    }
+    let big_json = td.join("doc.json");
+    let mut j = String::from("[\n");
+    for i in 0..300usize {
+        if i > 0 {
+            j.push_str(",\n");
+        }
+        j.push_str(&format!(
+            "  {{\"id\": {i}, \"kind\": \"event\", \"ok\": true, \"msg\": \"hello-{i}\"}}"
+        ));
+    }
+    j.push_str("\n]\n");
+    fs::write(&big_json, &j).unwrap();
+
+    // 1. CLI `--transform json` + `--verify`
+    let json_arc = td.join("doc.json.tfs");
+    let st = Command::new(tfs_bin())
+        .args([
+            "pack",
+            big_json.to_str().unwrap(),
+            "-o",
+            json_arc.to_str().unwrap(),
+            "--transform",
+            "json",
+            "--verify",
+        ])
+        .output()
+        .unwrap();
+    assert!(st.status.success(), "pack --transform json failed: {}", String::from_utf8_lossy(&st.stderr));
+
+    let info_j = Command::new(tfs_bin())
+        .args(["info", json_arc.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(info_j.status.success());
+    let iv: serde_json::Value = serde_json::from_slice(&info_j.stdout).unwrap();
+    assert_eq!(iv["integrity_mode"], "file");
+    assert!(iv["by_transform"].get("json_tree").is_some(), "expected json_tree in info: {iv}");
+
+    // 2. CLI `--integrity block` + `--verify` + `info --json` + `ls --json` + `unpack`
+    let blk_arc = td.join("swarm_block.tfs");
+    let st2 = Command::new(tfs_bin())
+        .args([
+            "pack",
+            tree.to_str().unwrap(),
+            "-o",
+            blk_arc.to_str().unwrap(),
+            "--integrity",
+            "block",
+            "--verify",
+        ])
+        .output()
+        .unwrap();
+    assert!(st2.status.success(), "pack --integrity block failed: {}", String::from_utf8_lossy(&st2.stderr));
+
+    let info_b = Command::new(tfs_bin())
+        .args(["info", blk_arc.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(info_b.status.success());
+    let ibv: serde_json::Value = serde_json::from_slice(&info_b.stdout).unwrap();
+    assert_eq!(ibv["integrity_mode"], "block");
+
+    let ls_b = Command::new(tfs_bin())
+        .args(["ls", blk_arc.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(ls_b.status.success());
+    let lbv: serde_json::Value = serde_json::from_slice(&ls_b.stdout).unwrap();
+    assert!(
+        lbv["entries"][0]["sha256"].is_null(),
+        "expected sha256=null for solid-block entry under --integrity block: {}",
+        lbv["entries"][0]
+    );
+
+    let out_dir = td.join("restored");
+    let up = Command::new(tfs_bin())
+        .args(["unpack", blk_arc.to_str().unwrap(), "-o", out_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(up.status.success(), "unpack --integrity block archive failed: {}", String::from_utf8_lossy(&up.stderr));
+    assert_eq!(
+        fs::read_to_string(out_dir.join("mod_00.toml")).unwrap(),
+        "[crate]\nname = \"m00\"\nver = \"0.1.0\"\n"
+    );
+
+    let _ = fs::remove_dir_all(&td);
+}
+
 // Keep BTreeMap import used cleanly if needed
 #[allow(dead_code)]
 fn _dummy(_m: BTreeMap<String, String>) {}

@@ -388,3 +388,214 @@ fn medium_raw_files_coalesce_into_solid_blocks_in_bundles() {
 
     let _ = fs::remove_dir_all(&td);
 }
+
+#[test]
+fn jshd_auto_forced_and_s3c_dual_path_guardrail() {
+    let td = temp_dir("jshd_s3c");
+    let reg = Arc::new(CodecRegistry::with_builtins());
+
+    // 1. Large structured pretty JSON (>300 KB so S3c Path A PostTransformSample runs!)
+    let pretty_path = td.join("api_issues.json");
+    let mut pretty = String::from("[\n");
+    for i in 0..1600usize {
+        if i > 0 {
+            pretty.push_str(",\n");
+        }
+        pretty.push_str(&format!(
+            "  {{\n    \"id\": {},\n    \"number\": {},\n    \"state\": \"{}\",\n    \"title\": \"Issue #{i} in subsystem-{}\",\n    \"user\": {{\"login\": \"dev_{}\", \"site_admin\": false}},\n    \"labels\": [\"bug\", \"tier-{}\"]\n  }}",
+            10_000_000 + i * 7,
+            i + 1,
+            if i % 3 == 0 { "closed" } else { "open" },
+            i % 12,
+            i % 15,
+            i % 4
+        ));
+    }
+    pretty.push_str("\n]\n");
+    assert!(pretty.len() > 300 * 1024);
+    fs::write(&pretty_path, &pretty).unwrap();
+
+    let pretty_tfs = td.join("api_issues.tfs");
+    pack_paths(
+        std::slice::from_ref(&pretty_path),
+        &pretty_tfs,
+        Arc::clone(&reg),
+        &PackOptions {
+            codec_id: "zstd".into(),
+            transform_policy: TransformPolicy::Auto,
+            verify_after_write: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let arc_p = Archive::open(&pretty_tfs, Arc::clone(&reg)).unwrap();
+    assert_eq!(arc_p.entries()[0].chunks[0].transform, TransformKind::JsonTree);
+    assert_eq!(arc_p.read_entry_bytes(0).unwrap(), pretty.as_bytes());
+
+    // 2. Large (>300 KB) minified JSON WITHOUT `.json` extension -> sniff + JSHD Auto
+    let min_path = td.join("payload_no_ext");
+    let mut min_json = String::from("{\"packages\":{");
+    for i in 0..2500usize {
+        if i > 0 {
+            min_json.push(',');
+        }
+        min_json.push_str(&format!(
+            "\"node_modules/pkg-{i:04}\":{{\"version\":\"1.{}.0\",\"resolved\":\"https://registry.npmjs.org/pkg-{i:04}/-/pkg-{i:04}-1.{}.0.tgz\",\"dev\":true}}",
+            i % 20,
+            i % 20
+        ));
+    }
+    min_json.push_str("}}");
+    assert!(min_json.len() > 300 * 1024);
+    fs::write(&min_path, &min_json).unwrap();
+
+    let min_tfs = td.join("min.tfs");
+    pack_paths(
+        std::slice::from_ref(&min_path),
+        &min_tfs,
+        Arc::clone(&reg),
+        &PackOptions {
+            codec_id: "zstd".into(),
+            transform_policy: TransformPolicy::Auto,
+            verify_after_write: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let arc_m = Archive::open(&min_tfs, Arc::clone(&reg)).unwrap();
+    assert_eq!(arc_m.entries()[0].chunks[0].transform, TransformKind::JsonTree);
+    assert_eq!(arc_m.read_entry_bytes(0).unwrap(), min_json.as_bytes());
+
+    // 3. Hostile >300 KB JSON (single huge incompressible random ASCII payload):
+    //    Auto guardrail must reject JsonTree to Raw; forced JsonTree must still round-trip byte-exact!
+    let hostile_path = td.join("hostile.json");
+    let mut hostile = String::with_capacity(360 * 1024);
+    hostile.push_str("{\"blob\":\"");
+    let mut rng = 0x1234_5678_9abc_def0u64;
+    let mut next_u64 = || {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        rng
+    };
+    let alphabet = b"ghijklmnopqrstuvwxyzGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&()*+,-./:;<=>?@^_`|~";
+    for _ in 0..340_000usize {
+        let idx = (next_u64() >> 16) as usize % alphabet.len();
+        hostile.push(alphabet[idx] as char);
+    }
+    hostile.push_str("\"}");
+    assert!(hostile.len() > 300 * 1024);
+    fs::write(&hostile_path, &hostile).unwrap();
+
+    let hostile_auto = td.join("hostile_auto.tfs");
+    pack_paths(
+        std::slice::from_ref(&hostile_path),
+        &hostile_auto,
+        Arc::clone(&reg),
+        &PackOptions {
+            codec_id: "zstd".into(),
+            transform_policy: TransformPolicy::Auto,
+            verify_after_write: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let arc_ha = Archive::open(&hostile_auto, Arc::clone(&reg)).unwrap();
+    assert_eq!(arc_ha.entries()[0].chunks[0].transform, TransformKind::Raw);
+    assert_eq!(arc_ha.read_entry_bytes(0).unwrap(), hostile.as_bytes());
+
+    let hostile_forced = td.join("hostile_forced.tfs");
+    pack_paths(
+        std::slice::from_ref(&hostile_path),
+        &hostile_forced,
+        Arc::clone(&reg),
+        &PackOptions {
+            codec_id: "lz4".into(),
+            transform_policy: TransformPolicy::JsonTree,
+            verify_after_write: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let arc_hf = Archive::open(&hostile_forced, Arc::clone(&reg)).unwrap();
+    assert_eq!(arc_hf.entries()[0].chunks[0].transform, TransformKind::JsonTree);
+    assert_eq!(arc_hf.read_entry_bytes(0).unwrap(), hostile.as_bytes());
+
+    // 4. >300 KB bimodal CSV through S3c Path B (lines 0..10% look structured, remaining 90% random strings)
+    let bimodal_path = td.join("bimodal.csv");
+    let mut bimodal = String::from("a,b\n");
+    for i in 0..300 {
+        bimodal.push_str(&format!("{i},same\n"));
+    }
+    for _ in 0..5500 {
+        let a = next_u64();
+        let b = next_u64();
+        let c = next_u64();
+        let d = next_u64();
+        bimodal.push_str(&format!("{a:016x}{b:016x},{c:016x}{d:016x}\n"));
+    }
+    assert!(bimodal.len() > 300 * 1024);
+    fs::write(&bimodal_path, &bimodal).unwrap();
+
+    for codec_id in ["zstd", "lz4"] {
+        let out = td.join(format!("bimodal_{codec_id}.tfs"));
+        pack_paths(
+            std::slice::from_ref(&bimodal_path),
+            &out,
+            Arc::clone(&reg),
+            &PackOptions {
+                codec_id: codec_id.into(),
+                transform_policy: TransformPolicy::Auto,
+                verify_after_write: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let arc_b = Archive::open(&out, Arc::clone(&reg)).unwrap();
+        assert_eq!(arc_b.read_entry_bytes(0).unwrap(), bimodal.as_bytes());
+    }
+
+    // 5. Multi-file bundle of medium (>64 KB) JSON files coalesces JSHD streams into a shared solid block!
+    let json_dir = td.join("medium_jsons");
+    fs::create_dir_all(&json_dir).unwrap();
+    for k in 0..4usize {
+        let mut doc = String::from("{\n  \"entries\": [\n");
+        for i in 0..1200usize {
+            if i > 0 {
+                doc.push_str(",\n");
+            }
+            doc.push_str(&format!(
+                "    {{\"id\": {}, \"group\": \"g{}\", \"name\": \"shared_item_{i:04}\", \"enabled\": true}}",
+                k * 1000 + i,
+                i % 5
+            ));
+        }
+        doc.push_str("\n  ]\n}\n");
+        assert!(doc.len() > 70 * 1024);
+        fs::write(json_dir.join(format!("part_{k}.json")), &doc).unwrap();
+    }
+    let json_bundle_tfs = td.join("medium_jsons.tfs");
+    let sum_jb = pack_paths(
+        &[json_dir],
+        &json_bundle_tfs,
+        Arc::clone(&reg),
+        &PackOptions {
+            codec_id: "zstd".into(),
+            transform_policy: TransformPolicy::Auto,
+            verify_after_write: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(sum_jb.entries, 4);
+    assert_eq!(
+        sum_jb.blocks, 1,
+        "expected 4 medium JSON files (~300 KB total) to coalesce into 1 shared solid JSHD block, got {}",
+        sum_jb.blocks
+    );
+    let arc_jb = Archive::open(&json_bundle_tfs, Arc::clone(&reg)).unwrap();
+    let info_jb = archive_info(&arc_jb);
+    assert_eq!(info_jb.by_transform.get("json_tree"), Some(&4));
+
+    let _ = fs::remove_dir_all(&td);
+}

@@ -16,8 +16,8 @@ use tfs_core::ops::{
 };
 use tfs_core::{
     inspect_schema, parse_byte_size, query_entry, read_columns_ordered, validate_jobs, Archive,
-    ByteCodec, CodecOptions, CodecRegistry, DetectedKind, PackOptions, QueryOptions, RoundtripMode,
-    TfsError, TransformPolicy, MIN_MEM_BUDGET_BYTES,
+    ByteCodec, CodecOptions, CodecRegistry, DetectedKind, IntegrityMode, PackOptions, QueryOptions,
+    RoundtripMode, TfsError, TransformPolicy, MIN_MEM_BUDGET_BYTES,
 };
 
 static GLOBAL_REGISTRY: OnceLock<Arc<CodecRegistry>> = OnceLock::new();
@@ -145,16 +145,27 @@ fn parse_mode(s: &str) -> PyResult<RoundtripMode> {
     }
 }
 
+fn parse_integrity(s: &str) -> PyResult<IntegrityMode> {
+    match s.to_ascii_lowercase().as_str() {
+        "file" => Ok(IntegrityMode::File),
+        "block" => Ok(IntegrityMode::Block),
+        other => Err(PyValueError::new_err(format!(
+            "invalid integrity '{other}' (expected 'file' or 'block')"
+        ))),
+    }
+}
+
 fn parse_transform(s: &str) -> PyResult<TransformPolicy> {
     match s.to_ascii_lowercase().as_str() {
         "auto" => Ok(TransformPolicy::Auto),
         "raw" => Ok(TransformPolicy::Raw),
         "tabular" => Ok(TransformPolicy::Tabular),
         "jsonl" => Ok(TransformPolicy::Jsonl),
+        "json" | "json_tree" => Ok(TransformPolicy::JsonTree),
         "log_template" => Ok(TransformPolicy::LogTemplate),
         "front_code" => Ok(TransformPolicy::FrontCode),
         other => Err(PyValueError::new_err(format!(
-            "invalid transform '{other}' (expected auto|raw|tabular|jsonl|log_template|front_code)"
+            "invalid transform '{other}' (expected auto|raw|tabular|jsonl|json|log_template|front_code)"
         ))),
     }
 }
@@ -460,6 +471,7 @@ fn extract_mem_budget(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<u64>> {
     codec = "zstd",
     level = None,
     mode = "strict",
+    integrity = "file",
     transform = "auto",
     prefer_queryable = false,
     block_size_kib = 2048,
@@ -477,6 +489,7 @@ fn pack(
     codec: &str,
     level: Option<i32>,
     mode: &str,
+    integrity: &str,
     transform: &str,
     prefer_queryable: bool,
     block_size_kib: usize,
@@ -512,6 +525,7 @@ fn pack(
             ..Default::default()
         },
         mode: parse_mode(mode)?,
+        integrity_mode: parse_integrity(integrity)?,
         transform_policy: parse_transform(transform)?,
         prefer_queryable,
         solid_block_size,
@@ -743,8 +757,7 @@ impl PyArchive {
     fn stat(&self, py: Python<'_>, member: Option<&str>) -> PyResult<Py<PyAny>> {
         let inner = self.get_inner()?;
         let idx = resolve_member_idx(&inner, member)?;
-        let entry = &inner.entries()[idx];
-        let summary = tfs_core::ops::EntrySummary::from_entry(idx, entry);
+        let summary = tfs_core::ops::EntrySummary::from_archive(&inner, idx);
         serialize_to_py(py, &summary)
     }
 

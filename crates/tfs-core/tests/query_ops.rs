@@ -272,3 +272,131 @@ fn dictionary_pruned_grep_matches_raw_exactly() {
 
     let _ = fs::remove_dir_all(&td);
 }
+
+#[test]
+fn tabular_horiz_diff_and_float_corra_column_pruned_query() {
+    use tfs_core::transform::col_enc::{column_ref_dependency, ColEncTag};
+
+    let td = temp_dir("corra_prune");
+    let src = td.join("market_corra.csv");
+    let col_names = [
+        "id",
+        "open",
+        "high",
+        "low",
+        "close",
+        "f_base",
+        "f_corr",
+        "big_unused_a",
+        "big_unused_b",
+    ];
+    let mut csv = format!("{}\n", col_names.join(","));
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_u64 = || {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        rng
+    };
+    let mut all_ohlc: Vec<[f64; 4]> = Vec::with_capacity(3500);
+    let mut all_floats: Vec<[f64; 2]> = Vec::with_capacity(3500);
+    for i in 0..3500usize {
+        // Large row-to-row jumps so vertical delta is huge, while horizontal spread is tiny!
+        let r1 = (next_u64() % 500_000) as f64;
+        let open = 100.00 + r1 * 0.01;
+        let high = open + 0.05 + ((i % 7) as f64) * 0.01;
+        let low = open - 0.05 - ((i % 5) as f64) * 0.01;
+        let close = open + 0.01 * (((i % 9) as f64) - 4.0);
+        // Variable-precision IEEE-754 float values with huge vertical jumps & tight horizontal correlation
+        let r2 = (next_u64() % 1_000_000) as f64;
+        let f_base = 10.123456789012345 + r2 * 0.017123456789;
+        let f_corr = f_base + 1e-6 * (((i % 11) as f64) - 5.0);
+        all_ohlc.push([open, high, low, close]);
+        all_floats.push([f_base, f_corr]);
+        csv.push_str(&format!(
+            "{i},{open:.2},{high:.2},{low:.2},{close:.2},{f_base},{f_corr},unused_payload_alpha_{i:06}_aaaaaaaaaaaaaaaaaaaaaa,unused_payload_beta_{i:06}_bbbbbbbbbbbbbbbbbbbbbb\n"
+        ));
+    }
+    fs::write(&src, &csv).unwrap();
+
+    let out = td.join("market_corra.csv.tfs");
+    let reg = Arc::new(CodecRegistry::with_builtins());
+    pack_paths(
+        std::slice::from_ref(&src),
+        &out,
+        Arc::clone(&reg),
+        &PackOptions {
+            transform_policy: TransformPolicy::Tabular,
+            verify_after_write: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let arc = Archive::open(&out, Arc::clone(&reg)).unwrap();
+    let chunk = &arc.entries()[0].chunks[0];
+
+    // Identify one dependent HorizDiff child in OHLC (cols 1..=4) and one Float-Corra child in floats (cols 5..=6)
+    let mut ohlc_child: Option<usize> = None;
+    for ci in 1..=4 {
+        let raw_col = arc
+            .read_stream_bytes(chunk.streams.iter().find(|s| s.role == format!("col:{ci}")).unwrap())
+            .unwrap();
+        if raw_col[0] == ColEncTag::HorizDiff as u8 && column_ref_dependency(&raw_col).unwrap().is_some() {
+            ohlc_child = Some(ci);
+        }
+    }
+    let ohlc_ci = ohlc_child.expect("expected at least one OHLC column to use HorizDiff");
+
+    let mut float_child: Option<usize> = None;
+    for ci in 5..=6 {
+        let raw_col = arc
+            .read_stream_bytes(chunk.streams.iter().find(|s| s.role == format!("col:{ci}")).unwrap())
+            .unwrap();
+        if raw_col[0] == ColEncTag::Float64 as u8 && column_ref_dependency(&raw_col).unwrap().is_some() {
+            float_child = Some(ci);
+        }
+    }
+    let float_ci = float_child.expect("expected one correlated float column to use Float-Corra");
+
+    let ohlc_name = col_names[ohlc_ci];
+    let float_name = col_names[float_ci];
+
+    let mut expected_rows: Vec<(f64, f64)> = Vec::new();
+    for i in 0..3500usize {
+        let ov = all_ohlc[i][ohlc_ci - 1];
+        let fv = all_floats[i][float_ci - 5];
+        if ov > 2500.0 {
+            expected_rows.push((ov, fv));
+        }
+    }
+
+    // Select ONLY the two dependent child columns WITHOUT selecting their parent columns or unused big columns!
+    let res = query_entry(
+        &arc,
+        0,
+        &QueryOptions {
+            select: vec![ohlc_name.into(), float_name.into()],
+            where_expr: Some(format!("{ohlc_name} > 2500.0")),
+            limit: None,
+        },
+    )
+    .unwrap();
+
+    assert!(res.stats.column_pruned, "expected column_pruned=true");
+    assert!(
+        res.stats.blocks_read < res.stats.blocks_total,
+        "expected I/O pruning skipping unused big columns: read {} of {}",
+        res.stats.blocks_read,
+        res.stats.blocks_total
+    );
+    assert_eq!(res.rows.len(), expected_rows.len());
+    for (got, (exp_o, exp_f)) in res.rows.iter().zip(expected_rows.iter()) {
+        let go = got[0].as_f64().unwrap();
+        let gf = got[1].as_f64().unwrap();
+        assert!((go - exp_o).abs() < 1e-6, "ohlc mismatch: {go} vs {exp_o}");
+        assert!((gf - exp_f).abs() < 1e-11, "float mismatch: {gf} vs {exp_f}");
+    }
+
+    let _ = fs::remove_dir_all(&td);
+}

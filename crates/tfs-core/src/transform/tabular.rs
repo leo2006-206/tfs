@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::container::RoundtripMode;
 use crate::error::{Result, TfsError};
-use crate::transform::col_enc::encode_column;
+use crate::transform::col_enc::{decode_columns_bounded, encode_columns_table};
 use crate::transform::EncodedTransform;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -556,10 +556,11 @@ pub fn encode_tabular(
         }
     }
 
-    // Encode each column independently (enables Milestone 4 column pruning!)
+    // Encode columns jointly (Cross-Scale Corra HorizDiff + Float-Corra) while keeping
+    // each column in its own independent stream (enables column-pruned `tfs query`!).
+    let encoded_cols = encode_columns_table(&cols);
     let mut streams = Vec::with_capacity(num_cols);
-    for (c, col_vals) in cols.iter().enumerate() {
-        let enc = encode_column(col_vals);
+    for (c, enc) in encoded_cols.into_iter().enumerate() {
         streams.push((format!("col:{c}"), enc));
     }
 
@@ -612,13 +613,7 @@ pub fn decode_tabular_bounded(
         )));
     }
 
-    let mut decoded_cols = Vec::with_capacity(num_cols);
-    for buf in col_streams {
-        decoded_cols.push(crate::transform::col_enc::decode_column_bounded(
-            buf,
-            max_out_bytes,
-        )?);
-    }
+    let decoded_cols = decode_columns_bounded(col_streams, max_out_bytes)?;
 
     let col_rows = decoded_cols[0].len();
     for (ci, col) in decoded_cols.iter().enumerate() {

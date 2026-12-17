@@ -285,3 +285,256 @@ fn detects_bitflip_corruption_in_block_and_footer() {
 
     let _ = fs::remove_dir_all(&td);
 }
+
+#[test]
+fn tfsc_file_vs_block_integrity_corruption_and_mixed_archive() {
+    use tfs_core::container::format::{
+        ArchiveHeader, ArchiveTrailer, FOOTER_CODEC_STORE, HEADER_LEN, TRAILER_LEN,
+    };
+    use tfs_core::container::tfsc::{decode_footer_envelope, encode_footer_envelope};
+    use tfs_core::ops::EntrySummary;
+    use tfs_core::IntegrityMode;
+
+    let td = temp_dir("tfsc_integrity");
+    let tree = td.join("mixed_tree");
+    fs::create_dir_all(tree.join("crates")).unwrap();
+    fs::create_dir_all(tree.join("data")).unwrap();
+
+    // 120 small TOML files (10 exact duplicates) -> multi-file solid block
+    let dup_toml = "[package]\nname = \"shared-dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    for i in 0..110usize {
+        fs::write(
+            tree.join(format!("crates/pkg_{i:03}.toml")),
+            format!("[package]\nname = \"pkg-{i:03}\"\nversion = \"1.{}.0\"\nedition = \"2021\"\n", i % 10),
+        )
+        .unwrap();
+    }
+    for i in 0..10usize {
+        fs::write(tree.join(format!("crates/dup_{i:02}.toml")), dup_toml).unwrap();
+    }
+
+    // 1 large >300 KB CSV file -> standalone transformed entry (NOT in multi-file solid block)
+    let mut big_csv = String::from("id,region,ms\n");
+    for i in 0..16_000usize {
+        big_csv.push_str(&format!("{i},us-east-{},{}\n", i % 4, 100 + (i % 500)));
+    }
+    fs::write(tree.join("data/metrics.csv"), &big_csv).unwrap();
+
+    let reg = Arc::new(CodecRegistry::with_builtins());
+    let file_tfs = td.join("mixed_file.tfs");
+    let block_tfs = td.join("mixed_block.tfs");
+
+    let sum_file = pack_paths(
+        std::slice::from_ref(&tree),
+        &file_tfs,
+        Arc::clone(&reg),
+        &PackOptions {
+            integrity_mode: IntegrityMode::File,
+            verify_after_write: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let sum_block = pack_paths(
+        std::slice::from_ref(&tree),
+        &block_tfs,
+        Arc::clone(&reg),
+        &PackOptions {
+            integrity_mode: IntegrityMode::Block,
+            verify_after_write: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Omitting ~110 per-file 32-byte SHA-256 digests saves > 3 KB in the EOF catalog
+    assert!(
+        sum_block.archive_bytes + 2500 < sum_file.archive_bytes,
+        "expected block integrity archive ({}) to save >2500 B vs file integrity ({})",
+        sum_block.archive_bytes,
+        sum_file.archive_bytes
+    );
+
+    let arc_b = Archive::open(&block_tfs, Arc::clone(&reg)).unwrap();
+    assert_eq!(arc_b.integrity_mode(), IntegrityMode::Block);
+    assert_eq!(archive_info(&arc_b).integrity_mode, IntegrityMode::Block);
+    assert!(arc_b.verify().unwrap().ok);
+
+    // Small solid-block entry has omitted per-file SHA-256 and backing block SHA-256
+    let (small_idx, small_e) = arc_b.find_entry("crates/pkg_000.toml").unwrap();
+    assert!(!arc_b.entry_has_sha256(small_idx));
+    assert!(EntrySummary::from_archive(&arc_b, small_idx).sha256.is_none());
+    let solid_bid = small_e.chunks[0].streams[0].block_id;
+    assert!(arc_b.block_sha256(solid_bid).is_some());
+
+    // Large CSV entry STILL retains per-file 256-bit SHA-256 (scoped Layer B invariant!)
+    let (csv_idx, _) = arc_b.find_entry("data/metrics.csv").unwrap();
+    assert!(arc_b.entry_has_sha256(csv_idx));
+    assert!(EntrySummary::from_archive(&arc_b, csv_idx).sha256.is_some());
+
+    // Unpack block-integrity archive and assert byte-exact restoration
+    let out_dir = td.join("unpacked_block");
+    let up = unpack_archive(&arc_b, &out_dir, &[], true).unwrap();
+    assert_eq!(up.files_extracted, 121);
+    assert_eq!(fs::read(out_dir.join("data/metrics.csv")).unwrap(), big_csv.as_bytes());
+    assert_eq!(fs::read(out_dir.join("crates/dup_05.toml")).unwrap(), dup_toml.as_bytes());
+
+    // Single-file archive packed with IntegrityMode::Block keeps per-file SHA-256 (zero bloat)
+    let single_tfs = td.join("single_block.tfs");
+    pack_paths(
+        &[tree.join("data/metrics.csv")],
+        &single_tfs,
+        Arc::clone(&reg),
+        &PackOptions {
+            integrity_mode: IntegrityMode::Block,
+            verify_after_write: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let arc_s = Archive::open(&single_tfs, Arc::clone(&reg)).unwrap();
+    assert!(arc_s.entry_has_sha256(0));
+    assert!(arc_s.block_sha256(0).is_none());
+
+    // Adversarial test: flip a byte inside a `store`-codec block-integrity solid block AND
+    // forge a valid block CRC32 + footer CRC32! `block_sha256` MUST still catch it on BOTH verify & unpack!
+    let store_blk_tfs = td.join("store_block.tfs");
+    pack_paths(
+        &[tree.join("crates")],
+        &store_blk_tfs,
+        Arc::clone(&reg),
+        &PackOptions {
+            codec_id: "store".into(),
+            integrity_mode: IntegrityMode::Block,
+            verify_after_write: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut raw_arc = fs::read(&store_blk_tfs).unwrap();
+    let tr_start = raw_arc.len() - TRAILER_LEN;
+    let trailer = ArchiveTrailer::from_bytes(raw_arc[tr_start..].try_into().unwrap()).unwrap();
+    let f_off = trailer.footer_offset as usize;
+    let f_len = trailer.footer_comp_len as usize;
+    let (mut cat, integ) =
+        decode_footer_envelope(&raw_arc[f_off..f_off + f_len], &reg, 64 * 1024 * 1024).unwrap();
+    assert!(!integ.block_sha256.is_empty());
+
+    // Flip 1 byte in block 0 payload and update block 0 CRC32 (forging CRC32 only, keeping block_sha256)
+    let blk0_off = cat.blocks[0].offset as usize;
+    let blk0_len = cat.blocks[0].comp_len as usize;
+    raw_arc[blk0_off + 5] ^= 0x01;
+    cat.blocks[0].crc32 = crc32fast::hash(&raw_arc[blk0_off..blk0_off + blk0_len]);
+
+    let new_footer = encode_footer_envelope(&cat, integ.mode, &integ.block_sha256, &reg).unwrap();
+    let mut forged = raw_arc[..f_off].to_vec();
+    let new_f_off = forged.len() as u64;
+    let new_f_crc = crc32fast::hash(&new_footer);
+    forged.extend_from_slice(&new_footer);
+    let new_trailer = ArchiveTrailer {
+        footer_offset: new_f_off,
+        footer_comp_len: new_footer.len() as u64,
+        footer_raw_len: new_footer.len() as u32,
+        footer_crc32: new_f_crc,
+        footer_codec_tag: FOOTER_CODEC_STORE,
+    };
+    forged.extend_from_slice(&new_trailer.to_bytes());
+    let forged_path = td.join("forged_crc_only.tfs");
+    fs::write(&forged_path, &forged).unwrap();
+
+    let arc_forged = Archive::open(&forged_path, Arc::clone(&reg)).unwrap();
+    let verr = arc_forged.verify().unwrap_err();
+    assert!(
+        verr.to_string().contains("SHA-256 mismatch"),
+        "expected block SHA-256 mismatch on CRC32-forged solid block, got: {verr}"
+    );
+    let uerr = unpack_archive(&arc_forged, &td.join("forged_out"), &[], true).unwrap_err();
+    assert!(
+        uerr.to_string().contains("SHA-256 mismatch"),
+        "expected unpack to catch block SHA-256 mismatch, got: {uerr}"
+    );
+
+    // 5. Backward compatibility: open and verify a legacy v1 CBOR-footer `.tfs` archive!
+    let legacy_path = td.join("legacy_cbor_v1.tfs");
+    let payload = b"legacy cbor catalog payload line 1\nline 2\n";
+    let payload_sha: [u8; 32] = {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(payload);
+        h.finalize().into()
+    };
+    let legacy_cat = tfs_core::container::Catalog {
+        format_version: 1,
+        creator: "tfs-0.1.0-legacy".into(),
+        created_unix_s: 1_700_000_000,
+        default_codec: "store".into(),
+        dicts: vec![],
+        blocks: vec![tfs_core::container::BlockDesc {
+            block_id: 0,
+            offset: HEADER_LEN as u64,
+            comp_len: payload.len() as u64,
+            raw_len: payload.len() as u64,
+            codec_id: "store".into(),
+            codec_opts: CodecOptions::default(),
+            dict_id: None,
+            crc32: crc32fast::hash(payload),
+        }],
+        entries: vec![tfs_core::container::EntryDesc {
+            path: "hello.txt".into(),
+            raw_size: payload.len() as u64,
+            sha256: payload_sha,
+            mtime_unix_s: 1_700_000_000,
+            unix_mode: 0o644,
+            line_count: Some(2),
+            kind: DetectedKind::Text,
+            roundtrip_mode: tfs_core::RoundtripMode::Strict,
+            dedup_of: None,
+            chunks: vec![tfs_core::container::ChunkDesc {
+                raw_offset: 0,
+                raw_len: payload.len() as u64,
+                line_start: 0,
+                line_count: 2,
+                transform: tfs_core::TransformKind::Raw,
+                transform_meta: None,
+                streams: vec![tfs_core::container::StreamRef {
+                    role: "raw".into(),
+                    block_id: 0,
+                    offset_in_block: 0,
+                    len: payload.len() as u64,
+                }],
+                seek_table: None,
+                zone_maps: None,
+            }],
+        }],
+        prev_footer_offset: None,
+    };
+    let mut cbor_raw = Vec::new();
+    ciborium::into_writer(&legacy_cat, &mut cbor_raw).unwrap();
+    let zstd = reg.get("zstd").unwrap();
+    let cbor_comp = zstd.compress(&cbor_raw, &CodecOptions::with_level(3)).unwrap();
+    let mut legacy_bytes = Vec::new();
+    legacy_bytes.extend_from_slice(&ArchiveHeader { version: 1, flags: 0 }.to_bytes());
+    legacy_bytes.extend_from_slice(payload);
+    let lf_off = legacy_bytes.len() as u64;
+    let lf_crc = crc32fast::hash(&cbor_comp);
+    legacy_bytes.extend_from_slice(&cbor_comp);
+    legacy_bytes.extend_from_slice(
+        &ArchiveTrailer {
+            footer_offset: lf_off,
+            footer_comp_len: cbor_comp.len() as u64,
+            footer_raw_len: cbor_raw.len() as u32,
+            footer_crc32: lf_crc,
+            footer_codec_tag: tfs_core::container::format::FOOTER_CODEC_ZSTD,
+        }
+        .to_bytes(),
+    );
+    fs::write(&legacy_path, &legacy_bytes).unwrap();
+
+    let arc_leg = Archive::open(&legacy_path, Arc::clone(&reg)).unwrap();
+    assert_eq!(arc_leg.integrity_mode(), IntegrityMode::File);
+    assert!(arc_leg.verify().unwrap().ok);
+    assert_eq!(arc_leg.read_entry_bytes(0).unwrap(), payload);
+
+    let _ = fs::remove_dir_all(&td);
+}

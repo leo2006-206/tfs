@@ -11,8 +11,8 @@ pub use codec::{
     CodecResourceLimits, MIN_MEM_BUDGET_BYTES,
 };
 pub use container::{
-    Archive, MemoryInput, PackOptions, PackSummary, RoundtripMode, TransformKind, VerifyIssue,
-    VerifyReport,
+    Archive, CatalogIntegrity, IntegrityMode, MemoryInput, PackOptions, PackSummary,
+    RoundtripMode, TransformKind, VerifyIssue, VerifyReport,
 };
 pub use error::{Result, TfsError};
 pub use ops::UnpackOptions;

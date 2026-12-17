@@ -14,7 +14,9 @@ use sha2::{Digest, Sha256};
 
 use crate::codec::{validate_jobs, CodecResourceLimits, MIN_MEM_BUDGET_BYTES};
 
-use crate::container::{sha256_hex, Archive, ChunkDesc, EntryDesc, RoundtripMode, TransformKind};
+use crate::container::{
+    sha256_hex, Archive, ChunkDesc, EntryDesc, IntegrityMode, RoundtripMode, TransformKind,
+};
 use crate::error::{Result, TfsError};
 use crate::sniff::DetectedKind;
 use crate::transform::col_enc::{column_may_contain_bytes, decode_column, read_varint, DecodedColumn};
@@ -28,6 +30,7 @@ pub struct ArchiveInfo {
     pub creator: String,
     pub created_unix_s: u64,
     pub default_codec: String,
+    pub integrity_mode: IntegrityMode,
     pub entries: usize,
     pub dedup_entries: usize,
     pub blocks: usize,
@@ -94,6 +97,7 @@ pub fn archive_info(arc: &Archive) -> ArchiveInfo {
         creator: cat.creator.clone(),
         created_unix_s: cat.created_unix_s,
         default_codec: cat.default_codec.clone(),
+        integrity_mode: arc.integrity_mode(),
         entries: cat.entries.len(),
         dedup_entries,
         blocks: cat.blocks.len(),
@@ -142,7 +146,7 @@ pub struct EntrySummary {
     pub kind: DetectedKind,
     pub roundtrip_mode: RoundtripMode,
     pub dedup: bool,
-    pub sha256: String,
+    pub sha256: Option<String>,
 }
 
 impl EntrySummary {
@@ -155,7 +159,25 @@ impl EntrySummary {
             kind: e.kind,
             roundtrip_mode: e.roundtrip_mode,
             dedup: e.dedup_of.is_some(),
-            sha256: sha256_hex(&e.sha256),
+            sha256: Some(sha256_hex(&e.sha256)),
+        }
+    }
+
+    pub fn from_archive(arc: &Archive, index: usize) -> Self {
+        let e = &arc.entries()[index];
+        Self {
+            index,
+            path: e.path.clone(),
+            raw_size: e.raw_size,
+            line_count: e.line_count,
+            kind: e.kind,
+            roundtrip_mode: e.roundtrip_mode,
+            dedup: e.dedup_of.is_some(),
+            sha256: if arc.entry_has_sha256(index) {
+                Some(sha256_hex(&e.sha256))
+            } else {
+                None
+            },
         }
     }
 }
@@ -197,7 +219,7 @@ pub fn find_entries(arc: &Archive, filter: &FindFilter) -> Result<Vec<EntrySumma
                 _ => continue,
             }
         }
-        out.push(EntrySummary::from_entry(idx, e));
+        out.push(EntrySummary::from_archive(arc, idx));
     }
     Ok(out)
 }
@@ -507,14 +529,27 @@ fn extract_entry_streaming(
             Vec::new()
         };
         if verify_sha256 && entry.roundtrip_mode == RoundtripMode::Strict {
-            let mut hasher = Sha256::new();
-            hasher.update(&data);
-            let got: [u8; 32] = hasher.finalize().into();
-            if got != entry.sha256 {
-                return Err(TfsError::Integrity(format!(
-                    "{}: SHA-256 mismatch during unpack",
-                    entry.path
-                )));
+            if arc.entry_has_sha256(entry_idx) {
+                let mut hasher = Sha256::new();
+                hasher.update(&data);
+                let got: [u8; 32] = hasher.finalize().into();
+                if got != entry.sha256 {
+                    return Err(TfsError::Integrity(format!(
+                        "{}: SHA-256 mismatch during unpack",
+                        entry.path
+                    )));
+                }
+            } else {
+                let covered = chunks
+                    .first()
+                    .and_then(|c| c.streams.first())
+                    .is_some_and(|s| arc.block_sha256(s.block_id).is_some());
+                if !covered || data.len() as u64 != entry.raw_size {
+                    return Err(TfsError::Integrity(format!(
+                        "{}: block-level integrity slice check failed during unpack",
+                        entry.path
+                    )));
+                }
             }
         }
         let (tmp_path, mut tmp_file) = create_unpack_sibling_tempfile(target)?;
@@ -572,6 +607,12 @@ fn extract_entry_streaming(
     drop(writer);
 
     if verify_sha256 && entry.roundtrip_mode == RoundtripMode::Strict {
+        if !arc.entry_has_sha256(entry_idx) {
+            return Err(TfsError::Integrity(format!(
+                "{}: multi-chunk entry missing per-file SHA-256",
+                entry.path
+            )));
+        }
         let got: [u8; 32] = hasher.finalize().into();
         if got != entry.sha256 {
             return Err(TfsError::Integrity(format!(

@@ -20,6 +20,9 @@ use crate::sniff::{sniff_content, DetectedKind};
 use crate::transform::{apply_transform, tabular::extract_tabular_header, TransformPolicy};
 
 const INDEPENDENT_STREAM_MIN_BYTES: usize = 16 * 1024;
+const MIN_CHUNK_FOR_SAMPLING: usize = 256 * 1024;
+const S3C_BAND_LOW: f64 = 0.92;
+const S3C_BAND_HIGH: f64 = 1.03;
 
 /// Configuration options for packing a `.tfs` archive.
 #[derive(Debug, Clone)]
@@ -27,6 +30,7 @@ pub struct PackOptions {
     pub codec_id: String,
     pub codec_opts: CodecOptions,
     pub mode: RoundtripMode,
+    pub integrity_mode: IntegrityMode,
     pub transform_policy: TransformPolicy,
     pub prefer_queryable: bool,
     pub small_file_threshold: usize,
@@ -46,6 +50,7 @@ impl Default for PackOptions {
             codec_id: "zstd".to_string(),
             codec_opts: CodecOptions::with_level(3),
             mode: RoundtripMode::Strict,
+            integrity_mode: IntegrityMode::File,
             transform_policy: TransformPolicy::Auto,
             prefer_queryable: false,
             small_file_threshold: 64 * 1024,
@@ -145,6 +150,7 @@ struct CompressedBlockPayload {
 struct FinishedSolidBlock {
     block: CompressedBlockPayload,
     slices: Vec<PendingSlice>,
+    raw_sha256: Option<[u8; 32]>,
 }
 
 struct FinishedLargeChunk {
@@ -749,107 +755,258 @@ fn compress_with_store_fallback(
     })
 }
 
-/// Process a single large/standalone chunk: try reversible transform + adaptive guardrail against raw.
-fn process_large_chunk(
-    job: LargeChunkJob,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SampleDecision {
+    AcceptTransform,
+    RejectRaw,
+    EscalatedToFull,
+}
+
+fn s3c_params_for_kind(kind: DetectedKind) -> (usize, usize, usize) {
+    match kind {
+        DetectedKind::Log | DetectedKind::Jsonl => (4, 64 * 1024, 160 * 1024),
+        _ => (2, 32 * 1024, 96 * 1024),
+    }
+}
+
+/// Extract `K = 8` evenly spaced line-aligned contiguous runs (preserving optional `#` comment
+/// preamble + CSV header line on chunk 0 for Tabular files).
+fn sample_stratified_lines(
+    data: &[u8],
+    include_header_line: bool,
+    k_runs: usize,
+    pct: usize,
+    min_b: usize,
+    max_b: usize,
+) -> Option<Vec<u8>> {
+    let target = (data.len() * pct / 100)
+        .clamp(min_b, max_b)
+        .min(data.len() / 2);
+    let mut out = Vec::with_capacity(target + 8192);
+
+    let body_start = if include_header_line {
+        let mut p = 0usize;
+        let lim = data.len().min(32 * 1024);
+        // Preserve leading `#` comment lines if present (e.g. Stocks.csv), plus the header row
+        while p < lim && data[p] == b'#' {
+            let rel = memchr::memchr(b'\n', &data[p..lim])?;
+            p += rel + 1;
+        }
+        let rel = memchr::memchr(b'\n', &data[p..lim])?;
+        let hdr_end = p + rel + 1;
+        out.extend_from_slice(&data[..hdr_end]);
+        hdr_end
+    } else {
+        0
+    };
+    let body = &data[body_start..];
+    if body.len() < 4096 {
+        return None;
+    }
+    let stride = body.len() / k_runs;
+    if stride < 1024 {
+        return None;
+    }
+    let win_bytes = (target / k_runs).max(2048).min(stride);
+
+    let mut total_lines = 0usize;
+    for w in 0..k_runs {
+        let zone_start = w * stride;
+        let zone_end = if w + 1 == k_runs {
+            body.len()
+        } else {
+            (w + 1) * stride
+        };
+        let start = if w == 0 {
+            0
+        } else {
+            let lim = (zone_start + 16384).min(zone_end);
+            match memchr::memchr(b'\n', &body[zone_start..lim]) {
+                Some(rel) => zone_start + rel + 1,
+                None => continue,
+            }
+        };
+        if start >= zone_end {
+            continue;
+        }
+        let target_end = (start + win_bytes).min(zone_end);
+        let lim = (target_end + 16384).min(zone_end);
+        let end = match memchr::memchr(b'\n', &body[target_end..lim]) {
+            Some(rel) => target_end + rel + 1,
+            None => match memchr::memrchr(b'\n', &body[start..target_end]) {
+                Some(rel) => start + rel + 1,
+                None => continue,
+            },
+        };
+        if end > start {
+            total_lines += memchr::memchr_iter(b'\n', &body[start..end]).count();
+            out.extend_from_slice(&body[start..end]);
+        }
+    }
+    if out.len() < 2048 || total_lines < 16 {
+        return None;
+    }
+    Some(out)
+}
+
+/// Extract `K` evenly-spaced proportional byte slices from an already-encoded stream
+/// (used for `PostTransformSample` on `JSHD` JSON trees so RFC 8259 braces are never broken).
+fn sample_stratified_bytes(data: &[u8], k_runs: usize, target_total: usize) -> Vec<u8> {
+    if data.len() <= target_total || data.len() < k_runs * 512 {
+        return data.to_vec();
+    }
+    let win = (target_total / k_runs).max(512);
+    let stride = data.len() / k_runs;
+    let mut out = Vec::with_capacity(win * k_runs);
+    for w in 0..k_runs {
+        let s = w * stride;
+        let e = (s + win).min(data.len());
+        out.extend_from_slice(&data[s..e]);
+    }
+    out
+}
+
+#[inline]
+fn compress_sample_len(
+    codec: &dyn ByteCodec,
+    sample: &[u8],
+    opts: &CodecOptions,
+    limits: CodecResourceLimits,
+) -> Result<usize> {
+    if codec.id() == "store" {
+        return Ok(sample.len());
+    }
+    let comp = codec.compress_with_limits(sample, opts, limits)?;
+    Ok(comp.len().min(sample.len()))
+}
+
+fn score_s3c_line_sample(
+    full_len: usize,
+    sample_raw: &[u8],
+    sample_xform_payload: &[u8],
+    sample_fixed_meta_bytes: usize,
+    codec: &dyn ByteCodec,
+    codec_opts: &CodecOptions,
+    limits: CodecResourceLimits,
+) -> Result<SampleDecision> {
+    let raw_c = compress_sample_len(codec, sample_raw, codec_opts, limits)?;
+    if raw_c == 0 {
+        return Ok(SampleDecision::RejectRaw);
+    }
+    let xf_c = compress_sample_len(codec, sample_xform_payload, codec_opts, limits)?;
+    let f = (sample_raw.len() as f64) / (full_len.max(1) as f64);
+    let est_meta = (sample_fixed_meta_bytes as f64) * 0.65 * f;
+    let s_ratio = ((xf_c as f64) + est_meta) / (raw_c as f64);
+    Ok(if s_ratio <= S3C_BAND_LOW {
+        SampleDecision::AcceptTransform
+    } else if s_ratio >= S3C_BAND_HIGH {
+        SampleDecision::RejectRaw
+    } else {
+        SampleDecision::EscalatedToFull
+    })
+}
+
+fn score_jshd_post_transform_sample(
+    raw: &[u8],
+    jshd_out: &[u8],
+    codec: &dyn ByteCodec,
+    codec_opts: &CodecOptions,
+    limits: CodecResourceLimits,
+) -> Result<SampleDecision> {
+    if raw.len() < MIN_CHUNK_FOR_SAMPLING {
+        return Ok(SampleDecision::EscalatedToFull);
+    }
+    let raw_target = (raw.len() * 4 / 100)
+        .clamp(32 * 1024, 128 * 1024)
+        .min(raw.len() / 2);
+    let frac = (raw_target as f64) / (raw.len() as f64);
+    let jshd_target = ((jshd_out.len() as f64) * frac).round().max(4096.0) as usize;
+
+    let s_raw = sample_stratified_bytes(raw, 8, raw_target);
+    let s_jshd = sample_stratified_bytes(jshd_out, 8, jshd_target);
+
+    let c_raw = compress_sample_len(codec, &s_raw, codec_opts, limits)?;
+    if c_raw == 0 {
+        return Ok(SampleDecision::RejectRaw);
+    }
+    let c_jshd = compress_sample_len(codec, &s_jshd, codec_opts, limits)?;
+
+    let eff_raw_f = (s_raw.len() as f64) / (raw.len() as f64);
+    let eff_jshd_f = (s_jshd.len() as f64) / (jshd_out.len().max(1) as f64);
+    let est_full_raw = (c_raw as f64) / eff_raw_f;
+    let est_full_jshd = (c_jshd as f64) / eff_jshd_f;
+    let s_ratio = est_full_jshd / est_full_raw.max(1.0);
+
+    Ok(if s_ratio <= S3C_BAND_LOW {
+        SampleDecision::AcceptTransform
+    } else if s_ratio >= S3C_BAND_HIGH {
+        SampleDecision::RejectRaw
+    } else {
+        SampleDecision::EscalatedToFull
+    })
+}
+
+/// Compress transformed streams into physical blocks, isolating `>= 16 KiB` Tabular/Jsonl streams
+/// into independent blocks for column/field I/O pruning while coalescing tiny streams.
+fn pack_transform_streams(
+    tr: crate::transform::EncodedTransform,
+    raw_chunk_len: usize,
     codec: &dyn ByteCodec,
     opts: &PackOptions,
     limits: CodecResourceLimits,
-) -> Result<FinishedLargeChunk> {
-    let raw_blk =
-        compress_with_store_fallback(codec, &job.raw_data, None, &opts.codec_opts, limits)?;
-    let raw_comp_len = raw_blk.comp_data.len();
+) -> Result<(
+    TransformKind,
+    Option<Vec<u8>>,
+    Vec<CompressedBlockPayload>,
+    Vec<(String, usize, u64, u64)>,
+    usize,
+)> {
+    let allow_split_blocks = matches!(tr.kind, TransformKind::Tabular | TransformKind::Jsonl)
+        && raw_chunk_len >= 256 * 1024;
 
-    let known_hdr_ref = job
-        .known_tabular_header
-        .as_ref()
-        .map(|(d, cols)| (*d, cols.as_slice()));
+    let mut blocks: Vec<CompressedBlockPayload> = Vec::new();
+    let mut stream_refs: Vec<(String, usize, u64, u64)> = Vec::new();
+    let mut small_buf = Vec::new();
+    let mut small_pending: Vec<(String, u64, u64)> = Vec::new();
 
-    let forced_transform =
-        !matches!(opts.transform_policy, TransformPolicy::Auto | TransformPolicy::Raw);
-    if opts.transform_policy != TransformPolicy::Raw
-        && (forced_transform || job.raw_data.len() >= 2048)
-    {
-        if let Some(tr) = apply_transform(
-            &job.raw_data,
-            job.kind,
-            opts.mode,
-            opts.transform_policy,
-            known_hdr_ref,
-        )? {
-            // Pack streams smartly:
-            // - Streams >= 16 KB in Tabular/Jsonl get independent Blocks (column/field I/O pruning!)
-            // - Smaller streams (or LogTemplate/FrontCode) share a single packed Block (zero framing waste!)
-            let allow_split_blocks = matches!(tr.kind, TransformKind::Tabular | TransformKind::Jsonl)
-                && job.raw_data.len() >= 256 * 1024;
-
-            let mut blocks: Vec<CompressedBlockPayload> = Vec::new();
-            let mut stream_refs: Vec<(String, usize, u64, u64)> = Vec::new();
-            let mut small_buf = Vec::new();
-            let mut small_pending: Vec<(String, u64, u64)> = Vec::new();
-
-            for (role, sbytes) in tr.streams {
-                if allow_split_blocks && sbytes.len() >= INDEPENDENT_STREAM_MIN_BYTES {
-                    let b_idx = blocks.len();
-                    let blk = compress_with_store_fallback(
-                        codec,
-                        &sbytes,
-                        None,
-                        &opts.codec_opts,
-                        limits,
-                    )?;
-                    stream_refs.push((role, b_idx, 0, sbytes.len() as u64));
-                    blocks.push(blk);
-                } else {
-                    let off = small_buf.len() as u64;
-                    let len = sbytes.len() as u64;
-                    small_buf.extend_from_slice(&sbytes);
-                    small_pending.push((role, off, len));
-                }
-            }
-
-            if !small_pending.is_empty() {
-                let b_idx = blocks.len();
-                let blk = compress_with_store_fallback(
-                    codec,
-                    &small_buf,
-                    None,
-                    &opts.codec_opts,
-                    limits,
-                )?;
-                blocks.push(blk);
-                for (role, off, len) in small_pending {
-                    stream_refs.push((role, b_idx, off, len));
-                }
-            }
-
-            let tr_total_bytes: usize =
-                blocks.iter().map(|b| b.comp_data.len()).sum::<usize>() + tr.meta_cbor.len();
-
-            let forced = opts.transform_policy != TransformPolicy::Auto;
-            let semantic_req = opts.mode == RoundtripMode::Semantic;
-            let queryable_keep = opts.prefer_queryable
-                && matches!(tr.kind, TransformKind::Tabular | TransformKind::Jsonl);
-            let beats_raw = tr_total_bytes * 100 <= raw_comp_len * 98;
-
-            if forced || semantic_req || queryable_keep || beats_raw {
-                return Ok(FinishedLargeChunk {
-                    entry_idx: job.entry_idx,
-                    raw_offset: job.raw_offset,
-                    raw_len: job.raw_len,
-                    line_start: job.line_start,
-                    line_count: job.line_count,
-                    transform: tr.kind,
-                    transform_meta: Some(tr.meta_cbor),
-                    blocks,
-                    stream_refs,
-                });
-            }
+    for (role, sbytes) in tr.streams {
+        if allow_split_blocks && sbytes.len() >= INDEPENDENT_STREAM_MIN_BYTES {
+            let b_idx = blocks.len();
+            let blk = compress_with_store_fallback(codec, &sbytes, None, &opts.codec_opts, limits)?;
+            stream_refs.push((role, b_idx, 0, sbytes.len() as u64));
+            blocks.push(blk);
+        } else {
+            let off = small_buf.len() as u64;
+            let len = sbytes.len() as u64;
+            small_buf.extend_from_slice(&sbytes);
+            small_pending.push((role, off, len));
         }
     }
 
-    // Fallback to Raw
-    Ok(FinishedLargeChunk {
+    if !small_pending.is_empty() {
+        let b_idx = blocks.len();
+        let blk = compress_with_store_fallback(codec, &small_buf, None, &opts.codec_opts, limits)?;
+        blocks.push(blk);
+        for (role, off, len) in small_pending {
+            stream_refs.push((role, b_idx, off, len));
+        }
+    }
+
+    let meta_len = tr.meta_cbor.len();
+    let total_bytes: usize = blocks.iter().map(|b| b.comp_data.len()).sum::<usize>() + meta_len;
+    let transform_meta = if tr.meta_cbor.is_empty() {
+        None
+    } else {
+        Some(tr.meta_cbor)
+    };
+    Ok((tr.kind, transform_meta, blocks, stream_refs, total_bytes))
+}
+
+fn finish_raw_chunk(
+    job: LargeChunkJob,
+    raw_blk: CompressedBlockPayload,
+) -> FinishedLargeChunk {
+    FinishedLargeChunk {
         entry_idx: job.entry_idx,
         raw_offset: job.raw_offset,
         raw_len: job.raw_len,
@@ -859,7 +1016,272 @@ fn process_large_chunk(
         transform_meta: None,
         blocks: vec![raw_blk],
         stream_refs: vec![("raw".to_string(), 0, 0, job.raw_len)],
-    })
+    }
+}
+
+/// Process a single large/standalone chunk using the Dual-Path `S3c` Stratified Sampling Guardrail:
+/// - Line formats (`Tabular`, `Jsonl`, `Log`, `Text`): `K = 8` line-aligned runs + $f$-amortized meta.
+/// - Single-document JSON (`JsonTree`/`JSHD`): fast `JSHD` once + `PostTransformSample` byte slices.
+/// - Borderline `[0.92, 1.03]` or `< 256 KiB` chunks escalate to exact full Oracle comparison.
+fn process_large_chunk(
+    job: LargeChunkJob,
+    codec: &dyn ByteCodec,
+    opts: &PackOptions,
+    limits: CodecResourceLimits,
+) -> Result<FinishedLargeChunk> {
+    let forced_transform =
+        !matches!(opts.transform_policy, TransformPolicy::Auto | TransformPolicy::Raw);
+    let auto_supported_kind = matches!(
+        job.kind,
+        DetectedKind::Tabular
+            | DetectedKind::Jsonl
+            | DetectedKind::Json
+            | DetectedKind::Log
+            | DetectedKind::Text
+    );
+
+    // 1. Raw-only fast path (skip all transforms & sampling)
+    if opts.transform_policy == TransformPolicy::Raw
+        || (!forced_transform && (!auto_supported_kind || job.raw_data.len() < 2048))
+    {
+        let raw_blk =
+            compress_with_store_fallback(codec, &job.raw_data, None, &opts.codec_opts, limits)?;
+        return Ok(finish_raw_chunk(job, raw_blk));
+    }
+
+    let known_hdr_ref = job
+        .known_tabular_header
+        .as_ref()
+        .map(|(d, cols)| (*d, cols.as_slice()));
+
+    // 2. Unconditional-keep policies (forced transform, semantic mode, or prefer_queryable)
+    let always_keep = forced_transform
+        || opts.mode == RoundtripMode::Semantic
+        || (opts.prefer_queryable && matches!(job.kind, DetectedKind::Tabular | DetectedKind::Jsonl));
+    if always_keep {
+        if let Some(tr) = apply_transform(
+            &job.raw_data,
+            job.kind,
+            opts.mode,
+            opts.transform_policy,
+            known_hdr_ref,
+        )? {
+            let (kind, transform_meta, blocks, stream_refs, _) =
+                pack_transform_streams(tr, job.raw_data.len(), codec, opts, limits)?;
+            return Ok(FinishedLargeChunk {
+                entry_idx: job.entry_idx,
+                raw_offset: job.raw_offset,
+                raw_len: job.raw_len,
+                line_start: job.line_start,
+                line_count: job.line_count,
+                transform: kind,
+                transform_meta,
+                blocks,
+                stream_refs,
+            });
+        }
+        let raw_blk =
+            compress_with_store_fallback(codec, &job.raw_data, None, &opts.codec_opts, limits)?;
+        return Ok(finish_raw_chunk(job, raw_blk));
+    }
+
+    // 3. Dual-Path S3c Stratified Sampling Guardrail for Auto chunks >= 256 KiB
+    let mut precomputed_tr: Option<crate::transform::EncodedTransform> = None;
+    if job.raw_data.len() >= MIN_CHUNK_FOR_SAMPLING {
+        if job.kind == DetectedKind::Json {
+            // Path A (`JSHD`): never line-slice; run fast JSHD once, then PostTransformSample!
+            let Some(tr) = apply_transform(
+                &job.raw_data,
+                job.kind,
+                opts.mode,
+                opts.transform_policy,
+                known_hdr_ref,
+            )?
+            else {
+                let raw_blk = compress_with_store_fallback(
+                    codec,
+                    &job.raw_data,
+                    None,
+                    &opts.codec_opts,
+                    limits,
+                )?;
+                return Ok(finish_raw_chunk(job, raw_blk));
+            };
+            let jshd_slice = tr.streams.first().map(|(_, b)| b.as_slice()).unwrap_or(&[]);
+            match score_jshd_post_transform_sample(
+                &job.raw_data,
+                jshd_slice,
+                codec,
+                &opts.codec_opts,
+                limits,
+            )? {
+                SampleDecision::AcceptTransform => {
+                    let (kind, transform_meta, blocks, stream_refs, _) =
+                        pack_transform_streams(tr, job.raw_data.len(), codec, opts, limits)?;
+                    return Ok(FinishedLargeChunk {
+                        entry_idx: job.entry_idx,
+                        raw_offset: job.raw_offset,
+                        raw_len: job.raw_len,
+                        line_start: job.line_start,
+                        line_count: job.line_count,
+                        transform: kind,
+                        transform_meta,
+                        blocks,
+                        stream_refs,
+                    });
+                }
+                SampleDecision::RejectRaw => {
+                    drop(tr);
+                    let raw_blk = compress_with_store_fallback(
+                        codec,
+                        &job.raw_data,
+                        None,
+                        &opts.codec_opts,
+                        limits,
+                    )?;
+                    return Ok(finish_raw_chunk(job, raw_blk));
+                }
+                SampleDecision::EscalatedToFull => {
+                    precomputed_tr = Some(tr);
+                }
+            }
+        } else {
+            // Path B (Line-oriented Tabular / Jsonl / Log / Text): K = 8 stratified line runs
+            let (pct, min_b, max_b) = s3c_params_for_kind(job.kind);
+            let include_header =
+                job.kind == DetectedKind::Tabular && job.known_tabular_header.is_none();
+            if let Some(sample_raw) =
+                sample_stratified_lines(&job.raw_data, include_header, 8, pct, min_b, max_b)
+            {
+                match apply_transform(
+                    &sample_raw,
+                    job.kind,
+                    opts.mode,
+                    opts.transform_policy,
+                    known_hdr_ref,
+                )? {
+                    None => {
+                        // Guard against quoted multiline CSV sliced mid-quote in sample
+                        let may_be_multiline_csv = job.kind == DetectedKind::Tabular
+                            && memchr::memchr(b'"', &sample_raw).is_some();
+                        if !may_be_multiline_csv {
+                            let raw_blk = compress_with_store_fallback(
+                                codec,
+                                &job.raw_data,
+                                None,
+                                &opts.codec_opts,
+                                limits,
+                            )?;
+                            return Ok(finish_raw_chunk(job, raw_blk));
+                        }
+                    }
+                    Some(s_tr) => {
+                        let total_stream_len: usize =
+                            s_tr.streams.iter().map(|(_, b)| b.len()).sum();
+                        let mut sample_payload = Vec::with_capacity(total_stream_len);
+                        for (_, b) in &s_tr.streams {
+                            sample_payload.extend_from_slice(b);
+                        }
+                        let dec = score_s3c_line_sample(
+                            job.raw_data.len(),
+                            &sample_raw,
+                            &sample_payload,
+                            s_tr.meta_cbor.len(),
+                            codec,
+                            &opts.codec_opts,
+                            limits,
+                        )?;
+                        match dec {
+                            SampleDecision::AcceptTransform => {
+                                if let Some(tr) = apply_transform(
+                                    &job.raw_data,
+                                    job.kind,
+                                    opts.mode,
+                                    opts.transform_policy,
+                                    known_hdr_ref,
+                                )? {
+                                    let (kind, transform_meta, blocks, stream_refs, _) =
+                                        pack_transform_streams(
+                                            tr,
+                                            job.raw_data.len(),
+                                            codec,
+                                            opts,
+                                            limits,
+                                        )?;
+                                    return Ok(FinishedLargeChunk {
+                                        entry_idx: job.entry_idx,
+                                        raw_offset: job.raw_offset,
+                                        raw_len: job.raw_len,
+                                        line_start: job.line_start,
+                                        line_count: job.line_count,
+                                        transform: kind,
+                                        transform_meta,
+                                        blocks,
+                                        stream_refs,
+                                    });
+                                }
+                                let raw_blk = compress_with_store_fallback(
+                                    codec,
+                                    &job.raw_data,
+                                    None,
+                                    &opts.codec_opts,
+                                    limits,
+                                )?;
+                                return Ok(finish_raw_chunk(job, raw_blk));
+                            }
+                            SampleDecision::RejectRaw => {
+                                let raw_blk = compress_with_store_fallback(
+                                    codec,
+                                    &job.raw_data,
+                                    None,
+                                    &opts.codec_opts,
+                                    limits,
+                                )?;
+                                return Ok(finish_raw_chunk(job, raw_blk));
+                            }
+                            SampleDecision::EscalatedToFull => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Exact Full Oracle Comparison (< 256 KiB chunks or borderline [0.92, 1.03] escalations)
+    let raw_blk =
+        compress_with_store_fallback(codec, &job.raw_data, None, &opts.codec_opts, limits)?;
+    let raw_comp_len = raw_blk.comp_data.len();
+
+    let tr_opt = match precomputed_tr {
+        Some(tr) => Some(tr),
+        None => apply_transform(
+            &job.raw_data,
+            job.kind,
+            opts.mode,
+            opts.transform_policy,
+            known_hdr_ref,
+        )?,
+    };
+    if let Some(tr) = tr_opt {
+        let (kind, transform_meta, blocks, stream_refs, tr_total_bytes) =
+            pack_transform_streams(tr, job.raw_data.len(), codec, opts, limits)?;
+        let beats_raw = tr_total_bytes * 100 <= raw_comp_len * 98;
+        if beats_raw {
+            return Ok(FinishedLargeChunk {
+                entry_idx: job.entry_idx,
+                raw_offset: job.raw_offset,
+                raw_len: job.raw_len,
+                line_start: job.line_start,
+                line_count: job.line_count,
+                transform: kind,
+                transform_meta,
+                blocks,
+                stream_refs,
+            });
+        }
+    }
+
+    Ok(finish_raw_chunk(job, raw_blk))
 }
 
 fn write_solid_block_to_writer<W: Write>(
@@ -867,6 +1289,7 @@ fn write_solid_block_to_writer<W: Write>(
     offset: &mut u64,
     block_descs: &mut Vec<BlockDesc>,
     entry_chunks: &mut [Vec<ChunkDesc>],
+    block_sha256: &mut HashMap<u32, [u8; 32]>,
     item: FinishedSolidBlock,
 ) -> Result<()> {
     let block_id = block_descs.len() as u32;
@@ -882,6 +1305,9 @@ fn write_solid_block_to_writer<W: Write>(
         dict_id: item.block.dict_id,
         crc32: item.block.crc32,
     });
+    if let Some(sha) = item.raw_sha256 {
+        block_sha256.insert(block_id, sha);
+    }
     *offset += comp_len;
 
     for s in item.slices {
@@ -1469,17 +1895,173 @@ pub fn pack_paths_and_memory(
 
     let mut dict_descs: Vec<DictDesc> = Vec::new();
     let mut block_descs: Vec<BlockDesc> = Vec::new();
+    let mut block_sha256: HashMap<u32, [u8; 32]> = HashMap::new();
     let mut entry_chunks: Vec<Vec<ChunkDesc>> = vec![Vec::new(); prepared.len()];
 
     let codec_arc = Arc::clone(&codec);
     let codec_opts = opts.codec_opts.clone();
 
     // Step 4a: Medium single-chunk candidates in multi-file bundles (bounded batches).
-    // Transformed entries write immediately to disk; Raw fallbacks coalesce into small_clusters
-    // if their (kind, ext) group has >= 2 files!
+    // - Multi-file medium JSON groups under Auto+Strict coalesce JSHD streams into shared solid blocks
+    //   and compare `solid(JSHD)` vs `solid(Raw)` so cross-file LZ77 sharing is never broken!
+    // - Other transformed entries write immediately to disk; Raw fallbacks coalesce into small_clusters
+    //   if their (kind, ext) group has >= 2 files!
     if !medium_candidates.is_empty() {
         let mut raw_medium_groups: BTreeMap<(DetectedKind, String), Vec<usize>> = BTreeMap::new();
-        for chunk_indices in medium_candidates.chunks(plan.max_in_flight_chunks) {
+        let mut medium_json_by_ext: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut other_medium: Vec<usize> = Vec::new();
+        let coalesce_json_auto =
+            opts.transform_policy == TransformPolicy::Auto && opts.mode == RoundtripMode::Strict;
+        for idx in medium_candidates {
+            if coalesce_json_auto && prepared[idx].kind == DetectedKind::Json {
+                let ext = ext_lower(&prepared[idx].archive_path);
+                medium_json_by_ext.entry(ext).or_default().push(idx);
+            } else {
+                other_medium.push(idx);
+            }
+        }
+
+        for (ext, mut j_indices) in medium_json_by_ext {
+            if j_indices.len() < 2 {
+                other_medium.extend(j_indices);
+                continue;
+            }
+            j_indices.sort_by(|&a, &b| {
+                let pa = &prepared[a].archive_path;
+                let pb = &prepared[b].archive_path;
+                basename(pa).cmp(basename(pb)).then_with(|| pa.cmp(pb))
+            });
+
+            let mut groups: Vec<Vec<usize>> = Vec::new();
+            let mut cur_grp: Vec<usize> = Vec::new();
+            let mut cur_bytes = 0usize;
+            for idx in j_indices {
+                let sz = prepared[idx].raw_size as usize;
+                if !cur_grp.is_empty() && cur_bytes + sz > plan.effective_solid_block_size {
+                    groups.push(std::mem::take(&mut cur_grp));
+                    cur_bytes = 0;
+                }
+                cur_grp.push(idx);
+                cur_bytes += sz;
+            }
+            if !cur_grp.is_empty() {
+                groups.push(cur_grp);
+            }
+
+            for grp in groups {
+                let mut raw_solid = Vec::new();
+                let mut jshd_solid = Vec::new();
+                let mut slices: Vec<(usize, u64, u64, TransformKind, &'static str, u64, u64)> =
+                    Vec::with_capacity(grp.len());
+                let mut any_jshd = false;
+                for &idx in &grp {
+                    let data = match prepared[idx].cached_bytes.take() {
+                        Some(b) => b,
+                        None => read_verified_source(&prepared[idx])?,
+                    };
+                    let raw_len = data.len() as u64;
+                    let lc = prepared[idx].line_count.unwrap_or(0);
+                    raw_solid.extend_from_slice(&data);
+                    let j_off = jshd_solid.len() as u64;
+                    if let Some(tr) =
+                        crate::transform::json_tree::encode_json_tree(&data, opts.mode)?
+                    {
+                        if let Some((_, sbytes)) = tr.streams.into_iter().next() {
+                            let slen = sbytes.len() as u64;
+                            jshd_solid.extend_from_slice(&sbytes);
+                            slices.push((
+                                idx,
+                                raw_len,
+                                lc,
+                                TransformKind::JsonTree,
+                                "jshd",
+                                j_off,
+                                slen,
+                            ));
+                            any_jshd = true;
+                            continue;
+                        }
+                    }
+                    jshd_solid.extend_from_slice(&data);
+                    slices.push((idx, raw_len, lc, TransformKind::Raw, "raw", j_off, raw_len));
+                }
+
+                if !any_jshd {
+                    raw_medium_groups
+                        .entry((DetectedKind::Json, ext.clone()))
+                        .or_default()
+                        .extend(grp);
+                    continue;
+                }
+
+                let (jshd_res, raw_res) = pool.install(|| {
+                    rayon::join(
+                        || {
+                            compress_with_store_fallback(
+                                &*codec_arc,
+                                &jshd_solid,
+                                None,
+                                &codec_opts,
+                                plan.codec_limits,
+                            )
+                        },
+                        || {
+                            compress_with_store_fallback(
+                                &*codec_arc,
+                                &raw_solid,
+                                None,
+                                &codec_opts,
+                                plan.codec_limits,
+                            )
+                        },
+                    )
+                });
+                let jshd_blk = jshd_res?;
+                let raw_blk = raw_res?;
+
+                if jshd_blk.comp_data.len() * 100 <= raw_blk.comp_data.len() * 98 {
+                    let block_id = block_descs.len() as u32;
+                    let comp_len = jshd_blk.comp_data.len() as u64;
+                    w.write_all(&jshd_blk.comp_data)?;
+                    block_descs.push(BlockDesc {
+                        block_id,
+                        offset,
+                        comp_len,
+                        raw_len: jshd_blk.raw_len,
+                        codec_id: jshd_blk.codec_id,
+                        codec_opts: jshd_blk.codec_opts,
+                        dict_id: jshd_blk.dict_id,
+                        crc32: jshd_blk.crc32,
+                    });
+                    offset += comp_len;
+                    for (idx, raw_len, lc, tr_kind, role, off_in_blk, slen) in slices {
+                        entry_chunks[idx].push(ChunkDesc {
+                            raw_offset: 0,
+                            raw_len,
+                            line_start: 0,
+                            line_count: lc,
+                            transform: tr_kind,
+                            transform_meta: None,
+                            streams: vec![StreamRef {
+                                role: role.to_string(),
+                                block_id,
+                                offset_in_block: off_in_blk,
+                                len: slen,
+                            }],
+                            seek_table: None,
+                            zone_maps: None,
+                        });
+                    }
+                } else {
+                    raw_medium_groups
+                        .entry((DetectedKind::Json, ext.clone()))
+                        .or_default()
+                        .extend(grp);
+                }
+            }
+        }
+
+        for chunk_indices in other_medium.chunks(plan.max_in_flight_chunks) {
             let mut batch = Vec::with_capacity(chunk_indices.len());
             for &idx in chunk_indices {
                 let data = match prepared[idx].cached_bytes.take() {
@@ -1572,17 +2154,26 @@ pub fn pack_paths_and_memory(
                                  w: &mut BufWriter<File>,
                                  offset: &mut u64,
                                  block_descs: &mut Vec<BlockDesc>,
-                                 entry_chunks: &mut [Vec<ChunkDesc>]|
+                                 entry_chunks: &mut [Vec<ChunkDesc>],
+                                 block_sha256: &mut HashMap<u32, [u8; 32]>|
          -> Result<()> {
             if batch.is_empty() {
                 return Ok(());
             }
             let jobs = std::mem::take(batch);
+            let want_block_sha = opts.integrity_mode == IntegrityMode::Block;
             let finished: Vec<Result<FinishedSolidBlock>> = pool.install(|| {
                 jobs.into_par_iter()
                     .map(|job| {
                         let dict_ref =
                             dict_opt.map(|(id, blob)| (*id, blob.as_slice()));
+                        let raw_sha256 = if want_block_sha && job.slices.len() > 1 {
+                            let mut hasher = Sha256::new();
+                            hasher.update(&job.raw_data);
+                            Some(hasher.finalize().into())
+                        } else {
+                            None
+                        };
                         let block = compress_with_store_fallback(
                             &*codec_arc,
                             &job.raw_data,
@@ -1593,12 +2184,20 @@ pub fn pack_paths_and_memory(
                         Ok(FinishedSolidBlock {
                             block,
                             slices: job.slices,
+                            raw_sha256,
                         })
                     })
                     .collect()
             });
             for res in finished {
-                write_solid_block_to_writer(w, offset, block_descs, entry_chunks, res?)?;
+                write_solid_block_to_writer(
+                    w,
+                    offset,
+                    block_descs,
+                    entry_chunks,
+                    block_sha256,
+                    res?,
+                )?;
             }
             Ok(())
         };
@@ -1687,6 +2286,7 @@ pub fn pack_paths_and_memory(
                         &mut offset,
                         &mut block_descs,
                         &mut entry_chunks,
+                        &mut block_sha256,
                     )?;
                 }
             }
@@ -1770,6 +2370,7 @@ pub fn pack_paths_and_memory(
             &mut offset,
             &mut block_descs,
             &mut entry_chunks,
+            &mut block_sha256,
         )?;
     }
 
@@ -1789,7 +2390,7 @@ pub fn pack_paths_and_memory(
         )?;
     }
 
-    // Step 7: Write Compressed CBOR Footer -> Trailer -> optional verify -> atomic rename
+    // Step 7: Write Columnar Split TFSC Footer -> Trailer -> optional verify -> atomic rename
     let mut entries = Vec::with_capacity(prepared.len());
     for (idx, p) in prepared.into_iter().enumerate() {
         let mut chunks = std::mem::take(&mut entry_chunks[idx]);
@@ -1824,31 +2425,26 @@ pub fn pack_paths_and_memory(
         prev_footer_offset: None,
     };
 
-    let mut cbor_raw = Vec::new();
-    ciborium::into_writer(&catalog, &mut cbor_raw)
-        .map_err(|e| TfsError::InvalidFormat(format!("catalog CBOR encode failed: {e}")))?;
-
-    let footer_codec = registry.get("zstd")?;
-    let footer_comp = footer_codec.compress(&cbor_raw, &CodecOptions::with_level(3))?;
-    let (footer_bytes, footer_codec_tag) = if footer_comp.len() < cbor_raw.len() {
-        (footer_comp, footer_codec_tag_from_id("zstd"))
-    } else {
-        (cbor_raw.clone(), FOOTER_CODEC_STORE)
-    };
+    let footer_bytes = crate::container::tfsc::encode_footer_envelope(
+        &catalog,
+        opts.integrity_mode,
+        &block_sha256,
+        &registry,
+    )?;
 
     let footer_offset = offset;
     let footer_crc32 = crc32fast::hash(&footer_bytes);
     w.write_all(&footer_bytes)?;
     offset += footer_bytes.len() as u64;
 
-    let footer_raw_len = u32::try_from(cbor_raw.len())
-        .map_err(|_| TfsError::InvalidFormat("catalog CBOR exceeds 4 GiB trailer limit".into()))?;
+    let footer_raw_len = u32::try_from(footer_bytes.len())
+        .map_err(|_| TfsError::InvalidFormat("catalog TFSC exceeds 4 GiB trailer limit".into()))?;
     let trailer = ArchiveTrailer {
         footer_offset,
         footer_comp_len: footer_bytes.len() as u64,
         footer_raw_len,
         footer_crc32,
-        footer_codec_tag,
+        footer_codec_tag: FOOTER_CODEC_STORE,
     };
     w.write_all(&trailer.to_bytes())?;
     offset += TRAILER_LEN as u64;
