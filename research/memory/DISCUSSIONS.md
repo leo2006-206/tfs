@@ -68,3 +68,16 @@
      - **Layer A (`C1_split_z3`, 100% lossless full 256-bit per-file SHA-256):** cut non-hash metadata `-65%..-79%` and sped up decode `1.5×–3.4×` across every archive (`project_tree` `3.70x→4.32x` z3 / `5.34x` xz6; `tree_vscode_ext` `7.71x→7.77x` beating `tar|zstd`; 1-file `saas_analytics` `-36.4%` smaller than CBOR; **blind Held-Out `tree_cargo_manifests`** `11.65x→12.13x` z3 / `13.75x` xz6, `2.1×` faster decode).
      - **Layer B (`C4a` / `C4b`, opt-in block-level SHA-256 for multi-file solid blocks):** pushed `project_tree` to **`8.32x` z3 / `13.17x` xz6** and Held-Out `tree_cargo_manifests` to **`12.79x` z3**, beating `tar | zstd` across all 3 swarms.
 - **Next Recommended Milestone:** We now have **7 orthogonal Held-Out-validated breakthroughs spanning `D1`–`D6`** ready for **Promotion Batch v2 into `crates/tfs-core/`** (Option 1), followed by launching the **Autonomous Research-Agent Loop (`H8`, `D8`)** on top of the v2 engine.
+
+## [2026-12-17T12:23Z – 12:48Z] Commit (`828b5ad`) + Pre-Promotion 7-Mechanism Combination, Interaction & Runtime Cost Audit (`exp_007`)
+- **User Guidance (refined via `/leo-prompt-refine`):** Commit `exp_005`/`exp_006`/`HANDOFF_0004`, then before promoting into `crates/tfs-core/`, design and run a unified combination evaluation (`exp_007`) mapping which mechanism targets which data, measuring synergy vs. interference across all 7 breakthroughs, and decomposing single-core runtime cost (transform encode/decode vs. guardrail probe vs. backend codec compress/decompress vs. net pack/unpack).
+- **Commit Completed:** `828b5ad` on `main` (production `crates/` and `python/` untouched).
+- **Pre-Promotion Gate Outcome (`exp_007` — PASSED with Zero Blockers, 5 Rules Locked):**
+  - Unified native Rust benchmark across all 24 Dev files (16 corpus + 5 Dev floats + 3 adversarial stress files) + 2 Dev swarms + all 9 blind Held-Out datasets × 4 codecs (`store`, `lz4`, `zstd-3`, `xz-6`, single-core `-j 1`, 100% SHA-256 verified).
+  - **`S3c × v2` Accuracy:** **`152 / 152` (`100.00%`)** exact Oracle match, **`+0 B` (`+0.000%`)** loss!
+  - **Three Real Interactions Caught Before Touching `tfs-core`:**
+    1. `I2` (`S3c × JSHD`): Naive line-slicing broke `JSHD` on pretty JSON (`iso_639_3`, Held-Out `iso_3166_2` failed `4/4` codecs); fixed to `100%` via `PostTransformSample` (`3.3×–4.8×` faster `xz-6`!).
+    2. `I1` (Column Precedence): Resolved `ieee_iab` vs `ieee_mam`/`ieee_oui36` via 3-tier `HexBinaryDelta → FrontCode → EvenHexBinary`.
+    3. `I3` (Stream Layout): Proved per-column `>=16 KB` blocks beat solid streams once Corra/RawDelim/Hex are active — keeping column-pruned `tfs query` intact with zero ratio penalty!
+  - **Runtime Cost Answer:** Backend compression runs **`6×–23×` faster** on transformed streams, making total Dev `xz-6` pack **`2.6×` faster than RAW `xz-6`** (`6.3 s` vs `16.4 s` raw / `20.6 s` v1) and `xz-6` unpack `1.13×–1.74×` faster than raw `xz-6`; `zstd-3` net pack beats `v1` by `1.11×–2.21×` (`120–311 MB/s`, `670 MB/s` prose rejection); on `store`/`lz4`, transform encode (`120–350 MB/s`) and decode (`350–1,500 MB/s`) trade raw memcpy speed for `2×–9.3×` smaller output.
+- **Ready Now:** Execute **Promotion Batch v2 into `crates/tfs-core/`** following the 5-rule integration blueprint in `exp_007/notebook.md`.

@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "exp_007_combination_interaction_eval"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tfs-core = { path = "../../../crates/tfs-core" }
+zmij = "1.0.23"
+ciborium = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+crc32fast = "1"
+memchr = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
