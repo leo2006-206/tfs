@@ -185,6 +185,59 @@ class TestAuditRegressions(unittest.TestCase):
             with self.assertRaises(TypeError):
                 tfs.unpack(arc, Path(td) / "u2", jobs=False)
 
+    def test_v2_m5_globs_str_and_bool_rejection_and_version_m1(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "dir"
+            d.mkdir()
+            (d / "a.txt").write_text("hello alpha\nworld\n")
+            (d / "b.log").write_text("hello beta\n")
+            arc_path = Path(td) / "dir.tfs"
+            tfs.pack(d, arc_path, verify=True)
+
+            # M1: module __version__ and archive creator reflect 0.2.0
+            self.assertEqual(tfs.__version__, "0.2.0")
+            with tfs.open(arc_path) as arc:
+                self.assertIn("0.2.0", arc.info()["creator"])
+
+                # M5: single str glob accepted consistently across wc, grep, unpack
+                wc_res = arc.wc(globs="*.txt")
+                self.assertEqual(len(wc_res), 1)
+                self.assertEqual(wc_res[0]["path"], "a.txt")
+
+                grep_res = arc.grep("hello", globs="*.txt")
+                self.assertEqual(len(grep_res["matches"]), 1)
+                self.assertEqual(grep_res["matches"][0]["path"], "a.txt")
+
+                # M5: bool rejected with TypeError on integer kwargs
+                for fn in [
+                    lambda: arc.list(min_size=True),
+                    lambda: arc.list(max_size=False),
+                    lambda: arc.list(min_lines=True),
+                    lambda: arc.list(max_lines=False),
+                    lambda: arc.grep("hello", context=True),
+                    lambda: arc.grep("hello", before_context=True),
+                    lambda: arc.grep("hello", after_context=False),
+                    lambda: arc.grep("hello", max_matches=True),
+                    lambda: arc.head(n=True),
+                    lambda: arc.tail(n=False),
+                ]:
+                    with self.assertRaises(TypeError):
+                        fn()
+
+            out_dir = Path(td) / "u_str"
+            u_res = tfs.unpack(arc_path, out_dir, globs="*.txt")
+            self.assertEqual(u_res["files_extracted"], 1)
+            self.assertTrue((out_dir / "a.txt").exists())
+            self.assertFalse((out_dir / "b.log").exists())
+
+            for fn in [
+                lambda: tfs.pack(d, Path(td) / "b1.tfs", block_size_kib=True),
+                lambda: tfs.pack(d, Path(td) / "b2.tfs", chunk_size_kib=False),
+                lambda: tfs.pack(d, Path(td) / "b3.tfs", level=True),
+            ]:
+                with self.assertRaises(TypeError):
+                    fn()
+
 
 if __name__ == "__main__":
     unittest.main()

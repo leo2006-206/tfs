@@ -779,6 +779,11 @@ pub fn decode_catalog_columnar(
         }
     };
     let hdr_flags = meta_raw[1];
+    if (hdr_flags & !0x0f) != 0 {
+        return Err(TfsError::InvalidFormat(format!(
+            "unknown tfsc header flags {hdr_flags:#x}"
+        )));
+    }
     let mut pos = 2usize;
 
     let format_version = u16::try_from(read_varint(meta_raw, &mut pos)?)
@@ -859,6 +864,9 @@ pub fn decode_catalog_columnar(
         }
         let codec_tags = read_rle_u64(meta_raw, &mut pos, nb)?;
         let bflags = read_rle_u8(meta_raw, &mut pos, nb)?;
+        if bflags.iter().any(|&f| (f & !0x07) != 0) {
+            return Err(TfsError::InvalidFormat("unknown tfsc block flags".into()));
+        }
 
         let mut levels: Vec<Option<i32>> = try_alloc_vec(nb, "tfsc block levels")?;
         levels.resize(nb, None);
@@ -891,8 +899,13 @@ pub fn decode_catalog_columnar(
 
         let mut prev_end = 0u64;
         for i in 0..nb {
-            let offset = (prev_end as i64).wrapping_add(off_deltas[i]) as u64;
-            prev_end = offset.wrapping_add(comp_lens[i]);
+            let off_i128 = (prev_end as i128) + (off_deltas[i] as i128);
+            let offset = u64::try_from(off_i128).map_err(|_| {
+                TfsError::InvalidFormat("tfsc block offset out of u64 bounds".into())
+            })?;
+            prev_end = offset.checked_add(comp_lens[i]).ok_or_else(|| {
+                TfsError::InvalidFormat("tfsc block end offset overflow".into())
+            })?;
             let codec_id = if codec_tags[i] == 0 {
                 default_codec.clone()
             } else {
@@ -952,6 +965,10 @@ pub fn decode_catalog_columnar(
                 block_sha256.insert(prev_bid, h);
             }
         }
+    } else if (hdr_flags & 0x08) != 0 {
+        return Err(TfsError::InvalidFormat(
+            "tfsc block_sha256 flag set with zero blocks".into(),
+        ));
     }
 
     // 3. Entries
@@ -1171,8 +1188,13 @@ pub fn decode_catalog_columnar(
             let (ei, bid) = solid_entries[si];
             let off_d = zigzag_decode(offs[k]);
             let cur = blk_cursors.entry(bid).or_insert(0);
-            let off = (*cur as i64).wrapping_add(off_d) as u64;
-            *cur = off.wrapping_add(raw_sizes[ei]);
+            let off_i128 = (*cur as i128) + (off_d as i128);
+            let off = u64::try_from(off_i128).map_err(|_| {
+                TfsError::InvalidFormat("tfsc solid stream offset out of u64 bounds".into())
+            })?;
+            *cur = off.checked_add(raw_sizes[ei]).ok_or_else(|| {
+                TfsError::InvalidFormat("tfsc solid stream end offset overflow".into())
+            })?;
             solid_reconstructed.insert(ei, (bid, off));
         }
     }
@@ -1213,6 +1235,11 @@ pub fn decode_catalog_columnar(
                         return Err(TfsError::InvalidFormat("truncated tfsc chunk header".into()));
                     }
                     let cf = meta_raw[pos];
+                    if (cf & !0x07) != 0 {
+                        return Err(TfsError::InvalidFormat(format!(
+                            "unknown tfsc chunk flags {cf:#x}"
+                        )));
+                    }
                     let tf = u8_to_transform(meta_raw[pos + 1])?;
                     pos += 2;
                     let raw_offset = read_varint(meta_raw, &mut pos)?;

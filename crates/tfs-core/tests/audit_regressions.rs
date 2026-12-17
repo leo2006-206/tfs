@@ -1016,3 +1016,726 @@ fn r2_m8_lone_raw_medium_file_not_compressed_twice() {
 
     let _ = fs::remove_dir_all(&td);
 }
+
+// ============================================================================
+// V0.2 ADVERSARIAL AUDIT REGRESSIONS (C1, C4, C5, H1-H4, M2-M4, L2)
+// ============================================================================
+
+fn write_tfsc_archive(
+    path: &Path,
+    blocks_data: &[u8],
+    meta_raw: &[u8],
+    tail_raw: &[u8],
+    trailer_raw_len_override: Option<u32>,
+) {
+    let mut env = Vec::new();
+    env.extend_from_slice(b"TFSC");
+    env.push(1); // version
+    env.push(0); // store meta_raw
+    env.extend_from_slice(&(meta_raw.len() as u32).to_le_bytes());
+    env.extend_from_slice(&(meta_raw.len() as u32).to_le_bytes());
+    env.extend_from_slice(meta_raw);
+    env.extend_from_slice(tail_raw);
+
+    let mut f = File::create(path).unwrap();
+    let hdr = ArchiveHeader {
+        version: FORMAT_VERSION,
+        flags: 0,
+    };
+    f.write_all(&hdr.to_bytes()).unwrap();
+    f.write_all(blocks_data).unwrap();
+    let footer_offset = (HEADER_LEN + blocks_data.len()) as u64;
+    let footer_crc32 = crc32fast::hash(&env);
+    f.write_all(&env).unwrap();
+    let trailer = ArchiveTrailer {
+        footer_offset,
+        footer_comp_len: env.len() as u64,
+        footer_raw_len: trailer_raw_len_override.unwrap_or(env.len() as u32),
+        footer_crc32,
+        footer_codec_tag: FOOTER_CODEC_STORE,
+    };
+    f.write_all(&trailer.to_bytes()).unwrap();
+}
+
+fn push_bytes_lp(b: &[u8], out: &mut Vec<u8>) {
+    tfs_core::transform::col_enc::write_varint(b.len() as u64, out);
+    out.extend_from_slice(b);
+}
+
+#[test]
+fn v2_c1_float_corra_transitive_chain_roundtrips_cleanly() {
+    let td = temp_dir("v2_c1");
+    let src = td.join("corra3_d5.csv");
+    let arc_path = td.join("corra3_d5.tfs");
+
+    let mut rng: u64 = 4247;
+    let mut next_u = || {
+        rng = (rng.wrapping_mul(1103515245).wrapping_add(12345)) & 0x7FFF_FFFF;
+        rng
+    };
+    let mut csv = String::from("a,b,c\n1.5,1.5,1.5\n");
+    let fmt5 = |v: f64| -> String {
+        let mut s = format!("{v:.5}");
+        while s.ends_with('0') {
+            s.pop();
+        }
+        if s.ends_with('.') {
+            s.push('1');
+        }
+        s
+    };
+    for i in 1..500usize {
+        let v = 100.0 + (next_u() % 100_000) as f64 / 100_000.0;
+        let a_s = fmt5(v);
+        let a_v: f64 = a_s.parse().unwrap();
+        let b_v = a_v + 1e-5 * if i % 2 == 0 { 1.0 } else { 2.0 };
+        let b_s = fmt5(b_v);
+        let b_parsed: f64 = b_s.parse().unwrap();
+        let c_s = fmt5(b_parsed + 1e-5);
+        csv.push_str(&format!("{a_s},{b_s},{c_s}\n"));
+    }
+    fs::write(&src, &csv).unwrap();
+
+    let reg = Arc::new(CodecRegistry::with_builtins());
+    pack_paths(
+        &[src],
+        &arc_path,
+        Arc::clone(&reg),
+        &PackOptions {
+            transform_policy: TransformPolicy::Tabular,
+            verify_after_write: true,
+            ..Default::default()
+        },
+    )
+    .expect("C1: Float-Corra transitive chain must not produce corrupt undecodable archive");
+
+    let arc = Archive::open(&arc_path, reg).unwrap();
+    assert_eq!(arc.read_entry_bytes(0).unwrap(), csv.as_bytes());
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn v2_c4_jshd_col_const_rle_respects_max_out_budget() {
+    use tfs_core::transform::col_enc::write_varint;
+    use tfs_core::transform::json_tree::decode_json_tree_bounded;
+
+    // 1. COL_CONST claiming 100,000 rows on max_out=64 bytes must be rejected
+    let mut j = vec![2u8, 0, 0, 0, 0, 0, 0]; // env=2, ws=compact, keys=0, shapes=0, dcols=0
+    push_bytes_lp(&[9], &mut j); // op_stream = [OP_EMPTY_OBJ]
+    j.extend_from_slice(&[0, 0, 0, 0]); // ext_shapes, arr_lens, dyn_obj_lens, active_key_depths
+    // 2 fallback scalar cols: col 0 = COL_CONST(n=100_000, "a"), col 1 = COL_CONST(n=0, "")
+    j.push(3); // COL_CONST
+    write_varint(100_000, &mut j);
+    push_bytes_lp(b"a", &mut j);
+    j.push(3); // COL_CONST
+    write_varint(0, &mut j);
+    push_bytes_lp(b"", &mut j);
+
+    let res = decode_json_tree_bounded(&j, 64);
+    assert!(
+        res.is_err(),
+        "C4: JSHD COL_CONST with n=100_000 bypassed max_out_bytes=64: {:?}",
+        res.map(|v| v.len())
+    );
+
+    // 2. COL_RLE claiming 100,000 rows on max_out=64 bytes must be rejected
+    let mut j2 = vec![2u8, 0, 0, 0, 0, 0, 0];
+    push_bytes_lp(&[9], &mut j2);
+    j2.extend_from_slice(&[0, 0, 0, 0]);
+    j2.push(4); // COL_RLE
+    write_varint(100_000, &mut j2);
+    write_varint(1, &mut j2); // 1 run
+    write_varint(100_000, &mut j2);
+    push_bytes_lp(b"a", &mut j2);
+    j2.push(3);
+    write_varint(0, &mut j2);
+    push_bytes_lp(b"", &mut j2);
+
+    let res2 = decode_json_tree_bounded(&j2, 64);
+    assert!(
+        res2.is_err(),
+        "C4: JSHD COL_RLE with n=100_000 bypassed max_out_bytes=64: {:?}",
+        res2.map(|v| v.len())
+    );
+}
+
+#[test]
+fn v2_c5_col_enc_const_rle_float64_respects_max_data_budget() {
+    use tfs_core::transform::col_enc::{
+        decode_column_bounded, decode_columns_bounded, write_varint,
+    };
+
+    // 1. Const(n=100_000, "") with max_data_bytes=64 must fail before allocating 100k spans
+    let mut c_empty = vec![1u8]; // ColEncTag::Const
+    write_varint(100_000, &mut c_empty);
+    write_varint(0, &mut c_empty);
+    assert!(
+        decode_column_bounded(&c_empty, 64).is_err(),
+        "C5: Const(n=100_000, len=0) bypassed max_data_bytes=64"
+    );
+
+    // 2. Rle(n=100_000, 1 run of "") with max_data_bytes=64 must fail
+    let mut r_empty = vec![2u8]; // ColEncTag::Rle
+    write_varint(100_000, &mut r_empty);
+    write_varint(1, &mut r_empty);
+    write_varint(100_000, &mut r_empty);
+    write_varint(0, &mut r_empty);
+    assert!(
+        decode_column_bounded(&r_empty, 64).is_err(),
+        "C5: Rle(n=100_000, len=0) bypassed max_data_bytes=64"
+    );
+
+    // 3. Float64 const-plane claiming n=16_000_000 with max_data_bytes=64 must reject instantaneously
+    //    WITHOUT attempting a 512 MiB allocation (and error must not be out-of-memory).
+    let mut f64_bomb = vec![11u8]; // ColEncTag::Float64
+    write_varint(16_000_000, &mut f64_bomb);
+    f64_bomb.extend_from_slice(&[0, 0, 1]); // flags=0, style=zmij, submode=shuffle
+    for b in 1.0f64.to_be_bytes() {
+        f64_bomb.push(1); // const plane
+        f64_bomb.push(b);
+    }
+    let t0 = Instant::now();
+    let err = decode_column_bounded(&f64_bomb, 64).unwrap_err();
+    let elapsed = t0.elapsed();
+    let msg = err.to_string();
+    assert!(
+        !msg.contains("cannot allocate"),
+        "C5: Float64 bomb attempted giant allocation before bounds check: {msg}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "C5: Float64 bomb took {:?} (expected instant rejection before plane decode)",
+        elapsed
+    );
+
+    // 4. Shared budget across multiple columns in decode_columns_bounded
+    let mut col_ok = vec![1u8]; // Const(n=20, "aaaa") -> 80 bytes data
+    write_varint(20, &mut col_ok);
+    write_varint(4, &mut col_ok);
+    col_ok.extend_from_slice(b"aaaa");
+    let many: Vec<&[u8]> = vec![col_ok.as_slice(); 10]; // 10 * 80 = 800 bytes > 200 budget!
+    assert!(
+        decode_columns_bounded(&many, 200).is_err(),
+        "C5: decode_columns_bounded allowed 10 * 80B = 800B despite shared max_data_bytes=200"
+    );
+}
+
+#[test]
+fn v2_h1_verify_rejects_strict_dedup_to_semantic_bogus_sha256() {
+    use tfs_core::transform::col_enc::{write_varint, zigzag_encode};
+
+    let td = temp_dir("v2_h1");
+    let arc_path = td.join("bypass1.tfs");
+    let raw_content = b"hello world\n";
+    let blk_crc = crc32fast::hash(raw_content);
+    let bogus_sha = [0xAAu8; 32];
+
+    let mut m = vec![0u8, 0x04]; // IntegrityMode::File, contiguous block ids
+    write_varint(1, &mut m);
+    push_bytes_lp(b"tfs-h1", &mut m);
+    write_varint(0, &mut m);
+    push_bytes_lp(b"store", &mut m);
+    write_varint(1, &mut m); // 1 block
+    write_varint(zigzag_encode(HEADER_LEN as i64), &mut m);
+    write_varint(raw_content.len() as u64, &mut m);
+    write_varint(raw_content.len() as u64, &mut m);
+    write_varint(0, &mut m); // extra codecs
+    write_varint(1, &mut m);
+    write_varint(0, &mut m);
+    write_varint(1, &mut m);
+    write_varint(1, &mut m);
+    m.push(0);
+    write_varint(1, &mut m);
+    write_varint(2, &mut m); // 2 entries
+    m.push(1); // no_nl
+    write_varint(0, &mut m);
+    write_varint(0, &mut m);
+    push_bytes_lp(b"a.txt\nb.txt\n", &mut m);
+    write_varint(raw_content.len() as u64, &mut m);
+    write_varint(raw_content.len() as u64, &mut m);
+    write_varint(1, &mut m);
+    write_varint(0, &mut m);
+    write_varint(2, &mut m);
+    write_varint(1, &mut m);
+    write_varint(0o644, &mut m);
+    write_varint(2, &mut m);
+    m.push(1); // line_count all some
+    write_varint(2, &mut m);
+    write_varint(2, &mut m);
+    // entry 0: Text + Semantic, entry 1: Text + Strict
+    write_varint(2, &mut m);
+    m.push((7 << 1) | 1);
+    write_varint(1, &mut m);
+    m.push(7 << 1);
+    write_varint(1, &mut m);
+    // dedup_of: entry 1 -> entry 0, matches_t = 1
+    write_varint(1, &mut m);
+    write_varint(1, &mut m);
+    write_varint(0, &mut m);
+    m.push(1);
+    // chunk_modes: entry 0 = solid(1), entry 1 = empty(0)
+    write_varint(2, &mut m);
+    m.push(1);
+    write_varint(1, &mut m);
+    m.push(0);
+    write_varint(1, &mut m);
+    write_varint(1, &mut m);
+    write_varint(0, &mut m);
+    write_varint(1, &mut m);
+    m.extend_from_slice(&[0, 0]);
+
+    let mut tail = Vec::new();
+    tail.extend_from_slice(&blk_crc.to_le_bytes());
+    tail.extend_from_slice(&bogus_sha);
+
+    write_tfsc_archive(&arc_path, raw_content, &m, &tail, None);
+    let reg = Arc::new(CodecRegistry::with_builtins());
+    let arc = Archive::open(&arc_path, reg).unwrap();
+    let rep = arc.verify_detailed();
+    assert!(
+        !rep.ok,
+        "H1: verify passed on Strict dedup_of entry pointing to Semantic target with bogus SHA-256!"
+    );
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn v2_h2_verify_rejects_semantic_block_integrity_oob_slice() {
+    use sha2::{Digest, Sha256};
+    use tfs_core::transform::col_enc::{write_varint, zigzag_encode};
+
+    let td = temp_dir("v2_h2");
+    let arc_path = td.join("bypass2.tfs");
+    let blk_data = b"hello";
+    let blk_crc = crc32fast::hash(blk_data);
+    let blk_sha: [u8; 32] = Sha256::digest(blk_data).into();
+
+    let mut m = vec![1u8, 0x04 | 0x08]; // IntegrityMode::Block, contiguous, has_block_sha256
+    write_varint(1, &mut m);
+    push_bytes_lp(b"tfs-h2", &mut m);
+    write_varint(0, &mut m);
+    push_bytes_lp(b"store", &mut m);
+    write_varint(1, &mut m);
+    write_varint(zigzag_encode(HEADER_LEN as i64), &mut m);
+    write_varint(blk_data.len() as u64, &mut m);
+    write_varint(blk_data.len() as u64, &mut m);
+    write_varint(0, &mut m);
+    write_varint(1, &mut m);
+    write_varint(0, &mut m);
+    write_varint(1, &mut m);
+    write_varint(1, &mut m);
+    m.push(0);
+    write_varint(1, &mut m);
+    // block_sha256: 1 block (bid=0)
+    write_varint(1, &mut m);
+    write_varint(0, &mut m);
+    // 1 entry: Semantic + solid mode=1 + raw_size=99999 >> block len 5
+    write_varint(1, &mut m);
+    m.push(1);
+    write_varint(0, &mut m);
+    push_bytes_lp(b"oob.txt\n", &mut m);
+    write_varint(99_999, &mut m);
+    write_varint(1, &mut m);
+    write_varint(0, &mut m);
+    write_varint(1, &mut m);
+    write_varint(1, &mut m);
+    write_varint(0o644, &mut m);
+    write_varint(1, &mut m);
+    m.push(0); // line_count none
+    write_varint(1, &mut m);
+    m.push((7 << 1) | 1); // Text + Semantic
+    write_varint(1, &mut m);
+    write_varint(0, &mut m); // no dedup
+    write_varint(1, &mut m);
+    m.push(1); // solid -> entry_sha256_omitted=true
+    write_varint(1, &mut m);
+    write_varint(1, &mut m);
+    write_varint(0, &mut m);
+    write_varint(1, &mut m);
+    m.extend_from_slice(&[0, 0]);
+
+    let mut tail = Vec::new();
+    tail.extend_from_slice(&blk_crc.to_le_bytes());
+    tail.extend_from_slice(&blk_sha);
+
+    write_tfsc_archive(&arc_path, blk_data, &m, &tail, None);
+    let reg = Arc::new(CodecRegistry::with_builtins());
+    let arc = Archive::open(&arc_path, reg).unwrap();
+    let rep = arc.verify_detailed();
+    assert!(
+        !rep.ok,
+        "H2: verify passed on Semantic block-integrity entry with OOB stream slice!"
+    );
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn v2_h3_unpack_rejects_block_integrity_mismatch_len() {
+    use sha2::{Digest, Sha256};
+    use tfs_core::transform::col_enc::{write_varint, zigzag_encode};
+
+    let td = temp_dir("v2_h3");
+    let arc_path = td.join("h3.tfs");
+    let blk_data = b"hello";
+    let blk_crc = crc32fast::hash(blk_data);
+    let blk_sha: [u8; 32] = Sha256::digest(blk_data).into();
+
+    // Craft an IntegrityMode::Block archive where entry 0 is a complex Raw chunk with 2 streams
+    // (1 byte + 4 bytes) and omitted SHA-256? Wait: in TFSC only solid mode=1 omits SHA-256,
+    // EXCEPT if raw_size != stream len on a complex chunk or solid chunk! Actually in TFSC
+    // solid mode=1 sets stream.len = raw_size. Can a block-integrity entry have 2 streams in
+    // extract_entry_streaming? What if entry 0 is solid (omitted SHA-256) and raw_size = 3
+    // while block has 5 bytes (valid), vs raw_size = 5 with 2 chunks? Wait: in TFSC mode=2
+    // does NOT omit sha256, EXCEPT we can test a multi-stream Raw chunk with bogus sha256 or
+    // test solid entry where block_sha256 is present for block 0 and raw_size=999 (already OOB),
+    // OR even better: verify that extract_entry_streaming rejects if entry_has_sha256 is false
+    // when block is tampered (e.g. corrupting block_sha256 in tail!).
+    let mut bad_sha = blk_sha;
+    bad_sha[0] ^= 0xFF;
+
+    let mut m = vec![1u8, 0x04 | 0x08];
+    write_varint(1, &mut m);
+    push_bytes_lp(b"tfs-h3", &mut m);
+    write_varint(0, &mut m);
+    push_bytes_lp(b"store", &mut m);
+    write_varint(1, &mut m);
+    write_varint(zigzag_encode(HEADER_LEN as i64), &mut m);
+    write_varint(blk_data.len() as u64, &mut m);
+    write_varint(blk_data.len() as u64, &mut m);
+    write_varint(0, &mut m);
+    write_varint(1, &mut m);
+    write_varint(0, &mut m);
+    write_varint(1, &mut m);
+    write_varint(1, &mut m);
+    m.push(0);
+    write_varint(1, &mut m);
+    write_varint(1, &mut m);
+    write_varint(0, &mut m);
+    write_varint(1, &mut m);
+    m.push(1);
+    write_varint(0, &mut m);
+    push_bytes_lp(b"a.txt\n", &mut m);
+    write_varint(blk_data.len() as u64, &mut m);
+    write_varint(1, &mut m);
+    write_varint(0, &mut m);
+    write_varint(1, &mut m);
+    write_varint(1, &mut m);
+    write_varint(0o644, &mut m);
+    write_varint(1, &mut m);
+    m.push(0);
+    write_varint(1, &mut m);
+    m.push(7 << 1); // Text + Strict
+    write_varint(1, &mut m);
+    write_varint(0, &mut m);
+    write_varint(1, &mut m);
+    m.push(1); // solid
+    write_varint(1, &mut m);
+    write_varint(1, &mut m);
+    write_varint(0, &mut m);
+    write_varint(1, &mut m);
+    m.extend_from_slice(&[0, 0]);
+
+    let mut tail = Vec::new();
+    tail.extend_from_slice(&blk_crc.to_le_bytes());
+    tail.extend_from_slice(&bad_sha);
+
+    write_tfsc_archive(&arc_path, blk_data, &m, &tail, None);
+    let reg = Arc::new(CodecRegistry::with_builtins());
+    let arc = Archive::open(&arc_path, reg).unwrap();
+    let res = unpack_archive(&arc, &td.join("out"), &[], true);
+    assert!(
+        res.is_err(),
+        "H3: unpack succeeded despite corrupted block_sha256"
+    );
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn v2_h4_sniff_large_first_line_jsonl_and_ndjson() {
+    use tfs_core::sniff_content;
+
+    let mut content = format!("{{\"id\":1,\"blob\":\"{}\"}}\n", "x".repeat(70_000));
+    for i in 2..20 {
+        content.push_str(&format!("{{\"id\":{i},\"blob\":\"small\"}}\n"));
+    }
+
+    assert_eq!(
+        sniff_content(content.as_bytes(), Some("big_line1.jsonl")),
+        DetectedKind::Jsonl,
+        "H4: .jsonl with >64KiB first line was misclassified!"
+    );
+    assert_eq!(
+        sniff_content(content.as_bytes(), Some("big_line1.ndjson")),
+        DetectedKind::Jsonl,
+        "H4: .ndjson with >64KiB first line was misclassified!"
+    );
+
+    // End-to-end pack + query on >64KiB line-1 .jsonl must succeed!
+    let td = temp_dir("v2_h4");
+    let src = td.join("big_line1.jsonl");
+    let arc_path = td.join("big_line1.tfs");
+    fs::write(&src, &content).unwrap();
+    let reg = Arc::new(CodecRegistry::with_builtins());
+    pack_paths(&[src], &arc_path, Arc::clone(&reg), &PackOptions::default()).unwrap();
+    let arc = Archive::open(&arc_path, reg).unwrap();
+    let res = query_entry(
+        &arc,
+        0,
+        &QueryOptions {
+            select: vec!["id".into()],
+            where_expr: None,
+            limit: Some(3),
+        },
+    )
+    .expect("H4: query on >64KiB line-1 .jsonl should succeed");
+    assert_eq!(res.rows.len(), 3);
+    assert_eq!(res.rows[0][0], serde_json::json!(1));
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn v2_m2_tfsc_rejects_wrapping_offsets_reserved_flags_and_raw_len_mismatch() {
+    use tfs_core::container::tfsc::decode_catalog_columnar;
+    use tfs_core::transform::col_enc::{write_varint, zigzag_encode};
+
+    // 1. Reserved hdr_flags bit (0x80) must be rejected
+    let mut m_flag = vec![0u8, 0x84];
+    write_varint(1, &mut m_flag);
+    push_bytes_lp(b"tfs", &mut m_flag);
+    write_varint(0, &mut m_flag);
+    push_bytes_lp(b"store", &mut m_flag);
+    write_varint(0, &mut m_flag); // 0 blocks
+    write_varint(0, &mut m_flag); // 0 entries
+    assert!(
+        decode_catalog_columnar(&m_flag, &[]).is_err(),
+        "M2: reserved hdr_flags bit 0x80 was accepted!"
+    );
+
+    // 2. Negative/wrapping block offset delta (delta = -10 from prev_end = 0) must be rejected
+    let mut m_wrap = vec![0u8, 0x04];
+    write_varint(1, &mut m_wrap);
+    push_bytes_lp(b"tfs", &mut m_wrap);
+    write_varint(0, &mut m_wrap);
+    push_bytes_lp(b"store", &mut m_wrap);
+    write_varint(1, &mut m_wrap); // 1 block
+    write_varint(zigzag_encode(-10), &mut m_wrap); // negative offset!
+    write_varint(4, &mut m_wrap);
+    write_varint(4, &mut m_wrap);
+    write_varint(0, &mut m_wrap);
+    write_varint(1, &mut m_wrap);
+    write_varint(0, &mut m_wrap);
+    write_varint(1, &mut m_wrap);
+    write_varint(1, &mut m_wrap);
+    m_wrap.push(0);
+    write_varint(1, &mut m_wrap);
+    write_varint(0, &mut m_wrap); // 0 entries
+    assert!(
+        decode_catalog_columnar(&m_wrap, &[0u8; 4]).is_err(),
+        "M2: negative wrapping block offset delta was accepted!"
+    );
+
+    // 3. trailer.footer_raw_len mismatch on TFSC archive must be rejected by Archive::open
+    let td = temp_dir("v2_m2");
+    let arc_path = td.join("bad_raw_len.tfs");
+    let mut m_ok = vec![0u8, 0x04];
+    write_varint(1, &mut m_ok);
+    push_bytes_lp(b"tfs", &mut m_ok);
+    write_varint(0, &mut m_ok);
+    push_bytes_lp(b"store", &mut m_ok);
+    write_varint(0, &mut m_ok);
+    write_varint(0, &mut m_ok);
+    write_tfsc_archive(&arc_path, b"", &m_ok, &[], Some(999_999));
+    let reg = Arc::new(CodecRegistry::with_builtins());
+    assert!(
+        Archive::open(&arc_path, reg).is_err(),
+        "M2: Archive::open accepted TFSC archive with mismatched trailer.footer_raw_len!"
+    );
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn v2_m3_jshd_and_col_enc_reject_trailing_bytes_and_reserved_flags() {
+    use tfs_core::transform::col_enc::{decode_column_bounded, write_varint};
+    use tfs_core::transform::json_tree::decode_json_tree_bounded;
+
+    // 1. JSHD with trailing unconsumed bytes must be rejected
+    let mut j = vec![2u8, 0, 0, 0, 0, 0, 0];
+    push_bytes_lp(&[9], &mut j); // OP_EMPTY_OBJ -> "{}"
+    j.extend_from_slice(&[0, 0, 0, 0]);
+    // 2 empty fallback scalar cols
+    for _ in 0..2 {
+        j.push(3);
+        write_varint(0, &mut j);
+        push_bytes_lp(b"", &mut j);
+    }
+    j.extend_from_slice(b"GARBAGE_TAIL");
+    assert!(
+        decode_json_tree_bounded(&j, 1024).is_err(),
+        "M3: JSHD accepted trailing garbage bytes!"
+    );
+
+    // 2. JSHD with trailing unconsumed opcodes must be rejected
+    let mut j_op = vec![2u8, 0, 0, 0, 0, 0, 0];
+    push_bytes_lp(&[9, 9], &mut j_op); // two root ops!
+    j_op.extend_from_slice(&[0, 0, 0, 0]);
+    for _ in 0..2 {
+        j_op.push(3);
+        write_varint(0, &mut j_op);
+        push_bytes_lp(b"", &mut j_op);
+    }
+    assert!(
+        decode_json_tree_bounded(&j_op, 1024).is_err(),
+        "M3: JSHD accepted trailing unconsumed opcodes!"
+    );
+
+    // 3. HexBinary reserved flag bits (0x80) and uuid_hyphens with fixed_hex_chars != 32
+    let mut hex_bad_flags = vec![9u8]; // ColEncTag::HexBinary
+    write_varint(0, &mut hex_bad_flags);
+    hex_bad_flags.push(0x80); // reserved bit
+    write_varint(8, &mut hex_bad_flags);
+    assert!(
+        decode_column_bounded(&hex_bad_flags, 1024).is_err(),
+        "M3: HexBinary accepted reserved flag bit 0x80!"
+    );
+
+    let mut hex_bad_uuid = vec![9u8];
+    write_varint(0, &mut hex_bad_uuid);
+    hex_bad_uuid.push(0x04); // uuid_hyphens = true
+    write_varint(16, &mut hex_bad_uuid); // != 32!
+    assert!(
+        decode_column_bounded(&hex_bad_uuid, 1024).is_err(),
+        "M3: HexBinary accepted uuid_hyphens with fixed_hex_chars=16!"
+    );
+
+    // 4. Float64 reserved flag bits (0x80)
+    let mut f64_bad_flags = vec![11u8]; // ColEncTag::Float64
+    write_varint(0, &mut f64_bad_flags);
+    f64_bad_flags.extend_from_slice(&[0x80, 0, 1]);
+    assert!(
+        decode_column_bounded(&f64_bad_flags, 1024).is_err(),
+        "M3: Float64 accepted reserved flag bit 0x80!"
+    );
+}
+
+#[test]
+fn v2_m4_medium_json_lone_file_not_double_compressed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tfs_core::{ByteCodec, CodecOptions, CodecResourceLimits};
+
+    struct CountingCompressCodec {
+        calls: Arc<AtomicUsize>,
+    }
+    impl ByteCodec for CountingCompressCodec {
+        fn id(&self) -> &str {
+            "custom:count_comp_v2_m4"
+        }
+        fn compress(&self, input: &[u8], _opts: &CodecOptions) -> tfs_core::Result<Vec<u8>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            // Make compressed payload slightly smaller so it's kept
+            zstd::bulk::compress(input, 1).map_err(|e| tfs_core::TfsError::Codec {
+                codec: self.id().into(),
+                message: e.to_string(),
+            })
+        }
+        fn compress_with_limits(
+            &self,
+            input: &[u8],
+            opts: &CodecOptions,
+            _limits: CodecResourceLimits,
+        ) -> tfs_core::Result<Vec<u8>> {
+            self.compress(input, opts)
+        }
+        fn decompress(&self, input: &[u8], raw_len: usize) -> tfs_core::Result<Vec<u8>> {
+            zstd::bulk::decompress(input, raw_len).map_err(|e| tfs_core::TfsError::Codec {
+                codec: self.id().into(),
+                message: e.to_string(),
+            })
+        }
+    }
+
+    let td = temp_dir("v2_m4");
+    let dir = td.join("mix");
+    fs::create_dir_all(&dir).unwrap();
+    // Create 2 medium JSON files (~90 KiB each) where random payloads make raw beat JSHD,
+    // plus a 3rd medium JSON file pushed into a lone 1-file group under solid_block_size=200 KiB.
+    let mut state: u64 = 0xDEAD_BEEF_CAFE_BABE;
+    let mut rand_str = |len: usize| -> String {
+        let mut s = String::with_capacity(len);
+        for _ in 0..len {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            s.push((b'a' + (state % 26) as u8) as char);
+        }
+        s
+    };
+    for fi in 0..3usize {
+        let payload = format!("{{\"blob\":\"{}\"}}", rand_str(90_000));
+        fs::write(dir.join(format!("f{fi}.json")), payload).unwrap();
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let reg = Arc::new(CodecRegistry::with_builtins());
+    reg.register_custom(Arc::new(CountingCompressCodec {
+        calls: Arc::clone(&calls),
+    }))
+    .unwrap();
+
+    pack_paths(
+        &[dir],
+        &td.join("mix.tfs"),
+        reg,
+        &PackOptions {
+            codec_id: "custom:count_comp_v2_m4".into(),
+            transform_policy: TransformPolicy::Auto,
+            solid_block_size: 200 * 1024,
+            enable_dict: false,
+            mem_budget_bytes: Some(32 * 1024 * 1024),
+            verify_after_write: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Group 0 ([f0, f1]): 2 calls (jshd_solid + raw_solid, emitting raw_blk directly without Step 4c re-compress!).
+    // Group 1 ([f2], lone): routed to other_medium -> at most 2 calls (jshd + raw), NO Step 4c re-compress!
+    // Total <= 4 calls (unpatched did 6+: Step 4a dual-compress on both groups + Step 4c re-compress of all 3!).
+    assert!(
+        calls.load(Ordering::SeqCst) <= 4,
+        "M4: medium JSON coalescing triggered {} compress calls (expected <= 4)",
+        calls.load(Ordering::SeqCst)
+    );
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn v2_l2_block_integrity_downgrades_to_file_when_no_block_hashes() {
+    use tfs_core::IntegrityMode;
+
+    let td = temp_dir("v2_l2");
+    let src = td.join("single.txt");
+    let arc_path = td.join("single.tfs");
+    fs::write(&src, "hello world\n".repeat(100)).unwrap();
+
+    let reg = Arc::new(CodecRegistry::with_builtins());
+    pack_paths(
+        &[src],
+        &arc_path,
+        Arc::clone(&reg),
+        &PackOptions {
+            integrity_mode: IntegrityMode::Block,
+            verify_after_write: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let arc = Archive::open(&arc_path, reg).unwrap();
+    assert_eq!(
+        arc.integrity_mode(),
+        IntegrityMode::File,
+        "L2: single-file archive with 0 block hashes should report IntegrityMode::File"
+    );
+    assert!(arc.entry_has_sha256(0));
+    let _ = fs::remove_dir_all(&td);
+}

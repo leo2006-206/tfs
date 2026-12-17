@@ -2560,6 +2560,11 @@ fn decode_single_with_ref(
                 return Err(TfsError::InvalidFormat("truncated hex column header".into()));
             }
             let flags = buf[pos];
+            if (flags & !0x0f) != 0 {
+                return Err(TfsError::InvalidFormat(format!(
+                    "unknown hex column flags {flags:#x}"
+                )));
+            }
             let fixed_hex_chars = buf[pos + 1];
             pos += 2;
             let quoted = (flags & 0x01) != 0;
@@ -2572,6 +2577,11 @@ fn decode_single_with_ref(
                     return Err(TfsError::InvalidFormat(
                         "hex column cannot combine uuid_hyphens with delta_u64".into(),
                     ));
+                }
+                if fixed_hex_chars != 32 {
+                    return Err(TfsError::InvalidFormat(format!(
+                        "invalid uuid hex char length {fixed_hex_chars} (expected 32)"
+                    )));
                 }
             } else if fixed_hex_chars == 0 || fixed_hex_chars > 128 {
                 return Err(TfsError::InvalidFormat(format!(
@@ -2777,6 +2787,11 @@ fn decode_single_with_ref(
                 return Err(TfsError::InvalidFormat("truncated float64 column header".into()));
             }
             let flags = buf[pos];
+            if (flags & !0x07) != 0 {
+                return Err(TfsError::InvalidFormat(format!(
+                    "unknown float64 column flags {flags:#x}"
+                )));
+            }
             let style = buf[pos + 1];
             let submode = buf[pos + 2];
             pos += 3;

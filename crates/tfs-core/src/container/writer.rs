@@ -1949,8 +1949,17 @@ pub fn pack_paths_and_memory(
             }
 
             for grp in groups {
+                if grp.len() < 2 {
+                    if small_clusters.contains_key(&(DetectedKind::Json, ext.clone())) {
+                        other_medium.extend(grp);
+                    } else {
+                        stream_large_indices.extend(grp);
+                    }
+                    continue;
+                }
                 let mut raw_solid = Vec::new();
                 let mut jshd_solid = Vec::new();
+                let mut raw_slices: Vec<(usize, u64, u64, u64)> = Vec::with_capacity(grp.len());
                 let mut slices: Vec<(usize, u64, u64, TransformKind, &'static str, u64, u64)> =
                     Vec::with_capacity(grp.len());
                 let mut any_jshd = false;
@@ -1961,7 +1970,9 @@ pub fn pack_paths_and_memory(
                     };
                     let raw_len = data.len() as u64;
                     let lc = prepared[idx].line_count.unwrap_or(0);
+                    let r_off = raw_solid.len() as u64;
                     raw_solid.extend_from_slice(&data);
+                    raw_slices.push((idx, raw_len, lc, r_off));
                     let j_off = jshd_solid.len() as u64;
                     if let Some(tr) =
                         crate::transform::json_tree::encode_json_tree(&data, opts.mode)?
@@ -1994,30 +2005,61 @@ pub fn pack_paths_and_memory(
                     continue;
                 }
 
-                let (jshd_res, raw_res) = pool.install(|| {
-                    rayon::join(
-                        || {
-                            compress_with_store_fallback(
-                                &*codec_arc,
-                                &jshd_solid,
-                                None,
-                                &codec_opts,
-                                plan.codec_limits,
+                let raw_solid_sha: Option<[u8; 32]> =
+                    if opts.integrity_mode == IntegrityMode::Block && grp.len() >= 2 {
+                        Some(Sha256::digest(&raw_solid).into())
+                    } else {
+                        None
+                    };
+
+                // Under --mem-budget or -j 1, compress sequentially and drop each uncompressed buffer
+                // immediately to avoid holding both buffers + two codec working sets concurrently.
+                let (jshd_blk, raw_blk) =
+                    if opts.mem_budget_bytes.is_some() || plan.effective_jobs <= 1 {
+                        let jb = compress_with_store_fallback(
+                            &*codec_arc,
+                            &jshd_solid,
+                            None,
+                            &codec_opts,
+                            plan.codec_limits,
+                        )?;
+                        drop(jshd_solid);
+                        let rb = compress_with_store_fallback(
+                            &*codec_arc,
+                            &raw_solid,
+                            None,
+                            &codec_opts,
+                            plan.codec_limits,
+                        )?;
+                        drop(raw_solid);
+                        (jb, rb)
+                    } else {
+                        let (jshd_res, raw_res) = pool.install(|| {
+                            rayon::join(
+                                || {
+                                    compress_with_store_fallback(
+                                        &*codec_arc,
+                                        &jshd_solid,
+                                        None,
+                                        &codec_opts,
+                                        plan.codec_limits,
+                                    )
+                                },
+                                || {
+                                    compress_with_store_fallback(
+                                        &*codec_arc,
+                                        &raw_solid,
+                                        None,
+                                        &codec_opts,
+                                        plan.codec_limits,
+                                    )
+                                },
                             )
-                        },
-                        || {
-                            compress_with_store_fallback(
-                                &*codec_arc,
-                                &raw_solid,
-                                None,
-                                &codec_opts,
-                                plan.codec_limits,
-                            )
-                        },
-                    )
-                });
-                let jshd_blk = jshd_res?;
-                let raw_blk = raw_res?;
+                        });
+                        drop(jshd_solid);
+                        drop(raw_solid);
+                        (jshd_res?, raw_res?)
+                    };
 
                 if jshd_blk.comp_data.len() * 100 <= raw_blk.comp_data.len() * 98 {
                     let block_id = block_descs.len() as u32;
@@ -2053,10 +2095,43 @@ pub fn pack_paths_and_memory(
                         });
                     }
                 } else {
-                    raw_medium_groups
-                        .entry((DetectedKind::Json, ext.clone()))
-                        .or_default()
-                        .extend(grp);
+                    // Emit already-compressed `raw_blk` directly instead of re-reading and
+                    // re-compressing the group in Step 4c.
+                    let block_id = block_descs.len() as u32;
+                    let comp_len = raw_blk.comp_data.len() as u64;
+                    w.write_all(&raw_blk.comp_data)?;
+                    block_descs.push(BlockDesc {
+                        block_id,
+                        offset,
+                        comp_len,
+                        raw_len: raw_blk.raw_len,
+                        codec_id: raw_blk.codec_id,
+                        codec_opts: raw_blk.codec_opts,
+                        dict_id: raw_blk.dict_id,
+                        crc32: raw_blk.crc32,
+                    });
+                    if let Some(sha) = raw_solid_sha {
+                        block_sha256.insert(block_id, sha);
+                    }
+                    offset += comp_len;
+                    for (idx, raw_len, lc, off_in_blk) in raw_slices {
+                        entry_chunks[idx].push(ChunkDesc {
+                            raw_offset: 0,
+                            raw_len,
+                            line_start: 0,
+                            line_count: lc,
+                            transform: TransformKind::Raw,
+                            transform_meta: None,
+                            streams: vec![StreamRef {
+                                role: "raw".to_string(),
+                                block_id,
+                                offset_in_block: off_in_blk,
+                                len: raw_len,
+                            }],
+                            seek_table: None,
+                            zone_maps: None,
+                        });
+                    }
                 }
             }
         }
@@ -2425,9 +2500,16 @@ pub fn pack_paths_and_memory(
         prev_footer_offset: None,
     };
 
+    let effective_integrity_mode =
+        if opts.integrity_mode == IntegrityMode::Block && block_sha256.is_empty() {
+            IntegrityMode::File
+        } else {
+            opts.integrity_mode
+        };
+
     let footer_bytes = crate::container::tfsc::encode_footer_envelope(
         &catalog,
-        opts.integrity_mode,
+        effective_integrity_mode,
         &block_sha256,
         &registry,
     )?;

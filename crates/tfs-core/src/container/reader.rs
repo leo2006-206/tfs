@@ -153,6 +153,13 @@ impl Archive {
         let (catalog, integrity) = if trailer.footer_codec_tag == FOOTER_CODEC_STORE
             && fbytes.starts_with(&TFSC_MAGIC)
         {
+            if fbytes.len() != trailer.footer_raw_len as usize {
+                return Err(TfsError::Integrity(format!(
+                    "footer raw_len mismatch (expected {}, got {})",
+                    trailer.footer_raw_len,
+                    fbytes.len()
+                )));
+            }
             crate::container::tfsc::decode_footer_envelope(
                 &fbytes,
                 &registry,

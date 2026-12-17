@@ -1010,7 +1010,7 @@ fn cli_schema_json() -> serde_json::Value {
             "guide": "tfs help python",
             "note": "Prefer `import tfs; with tfs.open(path) as arc: arc.read_columns(...)` over unpacking or parsing `tfs cat` CSV output in Python.",
             "functions": ["open", "pack", "unpack", "verify", "list_codecs", "register_codec", "unregister_codec"],
-            "archive_methods": ["info", "list", "stat", "schema", "read_columns", "query", "query_with_stats", "read_text", "read_bytes", "head", "tail", "slice", "wc", "grep", "verify"]
+            "archive_methods": ["info", "list", "stat", "schema", "read_columns", "query", "query_with_stats", "read_text", "read_bytes", "head", "tail", "slice", "wc", "grep", "verify", "close"]
         },
         "error_codes": {
             "E_EXISTS": "Target already exists (pass --force / -f on unpack)",
@@ -1154,12 +1154,12 @@ fn help_topic_text(topic: &str) -> Option<&'static str> {
         "transforms" => Some(concat!(
             "TOPIC: transforms (Format-Aware Reversible Transforms)\n",
             "\n",
-            "Canonical names (identical in `--transform`, `tfs info`, and `tfs-py`):\n",
+            "Canonical names (use with `--transform` / `tfs-py`; `tfs info` reports `json_tree` for `json`):\n",
             "  auto         Sniff content & pick best transform with >=2% adaptive raw fallback (default)\n",
             "  raw          Bypass structural transforms; compress raw bytes directly\n",
             "  tabular      RFC-4180 CSV/TSV columnar transform (enables column-pruned `tfs query`)\n",
             "  jsonl        Schema-shape + per-key shredded JSONL transform (enables field-pruned `tfs query`)\n",
-            "  json         Unified shape-collapsed + dynamic-key single-document JSON tree shredder (`json_tree`)\n",
+            "  json         Unified shape-collapsed + dynamic-key single-document JSON tree shredder (alias `json_tree`; shown as `json_tree` in `tfs info`)\n",
             "  log_template CLP-style static template + variable columns (enables dict-pruned `tfs grep -F`)\n",
             "  front_code   Prefix delta coding for sorted line lists\n",
         )),

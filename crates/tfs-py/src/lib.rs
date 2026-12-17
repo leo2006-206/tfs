@@ -409,6 +409,26 @@ fn unregister_codec(codec_id: &str) -> PyResult<bool> {
     registry().unregister(codec_id).map_err(to_py_err)
 }
 
+fn extract_nonbool_int<T>(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<T>
+where
+    for<'a> T: pyo3::FromPyObject<'a>,
+{
+    if obj.is_instance_of::<PyBool>() || !obj.is_instance_of::<PyInt>() {
+        return Err(PyTypeError::new_err(format!("{name} must be an int")));
+    }
+    obj.extract::<T>()
+}
+
+fn extract_opt_nonbool_int<T>(obj: Option<&Bound<'_, PyAny>>, name: &str) -> PyResult<Option<T>>
+where
+    for<'a> T: pyo3::FromPyObject<'a>,
+{
+    match obj {
+        Some(o) => Ok(Some(extract_nonbool_int(o, name)?)),
+        None => Ok(None),
+    }
+}
+
 fn extract_jobs(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<usize>> {
     let Some(obj) = obj else {
         return Ok(None);
@@ -474,8 +494,8 @@ fn extract_mem_budget(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<u64>> {
     integrity = "file",
     transform = "auto",
     prefer_queryable = false,
-    block_size_kib = 2048,
-    chunk_size_kib = 4096,
+    block_size_kib = None,
+    chunk_size_kib = None,
     enable_dict = true,
     verify = false,
     jobs = None,
@@ -487,13 +507,13 @@ fn pack(
     inputs: &Bound<'_, PyAny>,
     output: PathBuf,
     codec: &str,
-    level: Option<i32>,
+    level: Option<&Bound<'_, PyAny>>,
     mode: &str,
     integrity: &str,
     transform: &str,
     prefer_queryable: bool,
-    block_size_kib: usize,
-    chunk_size_kib: usize,
+    block_size_kib: Option<&Bound<'_, PyAny>>,
+    chunk_size_kib: Option<&Bound<'_, PyAny>>,
     enable_dict: bool,
     verify: bool,
     jobs: Option<&Bound<'_, PyAny>>,
@@ -503,6 +523,11 @@ fn pack(
     if input_paths.is_empty() {
         return Err(PyValueError::new_err("inputs cannot be empty"));
     }
+    let level: Option<i32> = extract_opt_nonbool_int(level, "level")?;
+    let block_size_kib: usize =
+        extract_opt_nonbool_int(block_size_kib, "block_size_kib")?.unwrap_or(2048);
+    let chunk_size_kib: usize =
+        extract_opt_nonbool_int(chunk_size_kib, "chunk_size_kib")?.unwrap_or(4096);
     if block_size_kib == 0 {
         return Err(PyValueError::new_err("block_size_kib must be >= 1"));
     }
@@ -562,17 +587,18 @@ fn unpack(
     py: Python<'_>,
     archive: PathBuf,
     output: PathBuf,
-    globs: Option<Vec<String>>,
+    globs: Option<&Bound<'_, PyAny>>,
     verify: bool,
     force: bool,
     jobs: Option<&Bound<'_, PyAny>>,
     mem_budget: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
+    let globs = extract_globs(globs)?;
     let jobs = extract_jobs(jobs)?;
     let mem_budget_bytes = extract_mem_budget(mem_budget)?;
     let reg = registry();
     let unpack_opts = UnpackOptions {
-        globs: globs.unwrap_or_default(),
+        globs,
         verify_sha256: verify,
         force,
         jobs,
@@ -729,10 +755,10 @@ impl PyArchive {
         py: Python<'_>,
         glob: Option<&Bound<'_, PyAny>>,
         kind: Option<&str>,
-        min_size: Option<u64>,
-        max_size: Option<u64>,
-        min_lines: Option<u64>,
-        max_lines: Option<u64>,
+        min_size: Option<&Bound<'_, PyAny>>,
+        max_size: Option<&Bound<'_, PyAny>>,
+        min_lines: Option<&Bound<'_, PyAny>>,
+        max_lines: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         let inner = self.get_inner()?;
         let globs = extract_globs(glob)?;
@@ -740,6 +766,10 @@ impl PyArchive {
             Some(k) => Some(parse_kind(k)?),
             None => None,
         };
+        let min_size = extract_opt_nonbool_int(min_size, "min_size")?;
+        let max_size = extract_opt_nonbool_int(max_size, "max_size")?;
+        let min_lines = extract_opt_nonbool_int(min_lines, "min_lines")?;
+        let max_lines = extract_opt_nonbool_int(max_lines, "max_lines")?;
         let filter = FindFilter {
             globs,
             kind: parsed_kind,
@@ -803,10 +833,11 @@ impl PyArchive {
         &self,
         py: Python<'_>,
         member_or_n: Option<&Bound<'_, PyAny>>,
-        n: Option<u64>,
+        n: Option<&Bound<'_, PyAny>>,
         member: Option<String>,
     ) -> PyResult<Vec<(u64, String)>> {
         let inner = self.get_inner()?;
+        let n = extract_opt_nonbool_int(n, "n")?;
         let (resolved_member, resolved_n) = parse_member_or_count(member_or_n, n, member, 20)?;
         let idx = resolve_member_idx(&inner, resolved_member.as_deref())?;
         clear_codec_pyerr();
@@ -824,10 +855,11 @@ impl PyArchive {
         &self,
         py: Python<'_>,
         member_or_n: Option<&Bound<'_, PyAny>>,
-        n: Option<u64>,
+        n: Option<&Bound<'_, PyAny>>,
         member: Option<String>,
     ) -> PyResult<Vec<(u64, String)>> {
         let inner = self.get_inner()?;
+        let n = extract_opt_nonbool_int(n, "n")?;
         let (resolved_member, resolved_n) = parse_member_or_count(member_or_n, n, member, 20)?;
         let idx = resolve_member_idx(&inner, resolved_member.as_deref())?;
         clear_codec_pyerr();
@@ -845,11 +877,13 @@ impl PyArchive {
         &self,
         py: Python<'_>,
         member_or_start: Option<&Bound<'_, PyAny>>,
-        start: Option<u64>,
-        end: Option<u64>,
+        start: Option<&Bound<'_, PyAny>>,
+        end: Option<&Bound<'_, PyAny>>,
         member: Option<String>,
     ) -> PyResult<Vec<(u64, String)>> {
         let inner = self.get_inner()?;
+        let start = extract_opt_nonbool_int(start, "start")?;
+        let end = extract_opt_nonbool_int(end, "end")?;
         let (resolved_member, resolved_start, resolved_end) = match member_or_start {
             Some(obj) if !obj.is_instance_of::<PyBool>() && obj.extract::<u64>().is_ok() => {
                 let s = obj.extract::<u64>()?;
@@ -893,22 +927,23 @@ impl PyArchive {
         &self,
         py: Python<'_>,
         member: Option<&str>,
-        globs: Option<Vec<String>>,
+        globs: Option<&Bound<'_, PyAny>>,
         fast: bool,
     ) -> PyResult<Py<PyAny>> {
         let inner = self.get_inner()?;
-        if member.is_some() && globs.as_ref().is_some_and(|g| !g.is_empty()) {
+        let parsed_globs = extract_globs(globs)?;
+        if member.is_some() && !parsed_globs.is_empty() {
             return Err(PyValueError::new_err(
                 "cannot specify both 'member' and 'globs'",
             ));
         }
         let indices: Vec<usize> = if let Some(m) = member {
             vec![resolve_member_idx(&inner, Some(m))?]
-        } else if let Some(g) = globs {
+        } else if !parsed_globs.is_empty() {
             find_entries(
                 &inner,
                 &FindFilter {
-                    globs: g,
+                    globs: parsed_globs,
                     ..Default::default()
                 },
             )
@@ -938,7 +973,7 @@ impl PyArchive {
         fixed_string = None,
         ignore_case = false,
         invert_match = false,
-        context = 0,
+        context = None,
         before_context = None,
         after_context = None,
         files_with_matches = false,
@@ -950,23 +985,30 @@ impl PyArchive {
         py: Python<'_>,
         pattern: String,
         member: Option<String>,
-        globs: Option<Vec<String>>,
+        globs: Option<&Bound<'_, PyAny>>,
         fixed_strings: Option<bool>,
         fixed_string: Option<bool>,
         ignore_case: bool,
         invert_match: bool,
-        context: usize,
-        before_context: Option<usize>,
-        after_context: Option<usize>,
+        context: Option<&Bound<'_, PyAny>>,
+        before_context: Option<&Bound<'_, PyAny>>,
+        after_context: Option<&Bound<'_, PyAny>>,
         files_with_matches: bool,
-        max_matches: Option<usize>,
+        max_matches: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         let inner = self.get_inner()?;
-        if member.is_some() && globs.as_ref().is_some_and(|g| !g.is_empty()) {
+        let parsed_globs = extract_globs(globs)?;
+        if member.is_some() && !parsed_globs.is_empty() {
             return Err(PyValueError::new_err(
                 "cannot specify both 'member' and 'globs'",
             ));
         }
+        let context: usize = extract_opt_nonbool_int(context, "context")?.unwrap_or(0);
+        let before_context: Option<usize> =
+            extract_opt_nonbool_int(before_context, "before_context")?;
+        let after_context: Option<usize> =
+            extract_opt_nonbool_int(after_context, "after_context")?;
+        let max_matches: Option<usize> = extract_opt_nonbool_int(max_matches, "max_matches")?;
         let fixed = match (fixed_strings, fixed_string) {
             (Some(a), Some(b)) if a != b => {
                 return Err(PyValueError::new_err(
@@ -987,7 +1029,7 @@ impl PyArchive {
             invert_match,
             files_with_matches,
             max_matches,
-            globs: globs.unwrap_or_default(),
+            globs: parsed_globs,
             member,
         };
         clear_codec_pyerr();
@@ -1019,9 +1061,10 @@ impl PyArchive {
         member: Option<&str>,
         select: Option<Vec<String>>,
         r#where: Option<String>,
-        limit: Option<usize>,
+        limit: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         let inner = self.get_inner()?;
+        let limit: Option<usize> = extract_opt_nonbool_int(limit, "limit")?;
         let idx = resolve_member_idx(&inner, member)?;
         let empty_select = select.as_ref().is_some_and(Vec::is_empty);
         let opts = QueryOptions {
@@ -1064,9 +1107,10 @@ impl PyArchive {
         member: Option<&str>,
         select: Option<Vec<String>>,
         r#where: Option<String>,
-        limit: Option<usize>,
+        limit: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         let inner = self.get_inner()?;
+        let limit: Option<usize> = extract_opt_nonbool_int(limit, "limit")?;
         let idx = resolve_member_idx(&inner, member)?;
         let empty_select = select.as_ref().is_some_and(Vec::is_empty);
         let opts = QueryOptions {
@@ -1100,9 +1144,10 @@ impl PyArchive {
         member: Option<&str>,
         columns: Option<Vec<String>>,
         r#where: Option<String>,
-        limit: Option<usize>,
+        limit: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         let inner = self.get_inner()?;
+        let limit: Option<usize> = extract_opt_nonbool_int(limit, "limit")?;
         let idx = resolve_member_idx(&inner, member)?;
         let empty_select = columns.as_ref().is_some_and(Vec::is_empty);
         let opts = QueryOptions {
@@ -1176,6 +1221,7 @@ fn open(py: Python<'_>, path: PathBuf) -> PyResult<PyArchive> {
 
 #[pymodule]
 fn tfs(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<PyArchive>()?;
     m.add_function(wrap_pyfunction!(list_codecs, m)?)?;
     m.add_function(wrap_pyfunction!(register_codec, m)?)?;

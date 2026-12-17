@@ -553,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "tfs-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "ciborium",
@@ -566,7 +566,7 @@ dependencies = [
 
 [[package]]
 name = "tfs-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ciborium",
  "crc32fast",

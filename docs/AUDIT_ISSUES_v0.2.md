@@ -119,30 +119,30 @@
 
 ### Medium
 
-#### [ ] M1 — Stale Version `0.1.0` Across Workspace, CLI, Archive `creator`, and Python Package
+#### [x] M1 — Stale Version `0.1.0` Across Workspace, CLI, Archive `creator`, and Python Package
 - **Location:** `Cargo.toml:12`, `pyproject.toml:7`, `crates/tfs-py/Cargo.toml:3`
 - **Fix Strategy:** Bump version to `0.2.0` across all 3 manifests and update any hardcoded `"tfs-0.1.0"` test fixtures if needed.
 
-#### [ ] M2 — Loose `TFSC` Wire Validation (Wrapping Offsets, Reserved Flags, Unchecked `footer_raw_len`)
+#### [x] M2 — Loose `TFSC` Wire Validation (Wrapping Offsets, Reserved Flags, Unchecked `footer_raw_len`)
 - **Location:** `crates/tfs-core/src/container/tfsc.rs:780, 893-894, 1157-1158, 1198`; `crates/tfs-core/src/container/reader.rs:153-160`
 - **Fix Strategy:**
   - Use checked signed-delta addition (`i128` checked into `u64`, rejecting negative results or `u64` overflow) for block offsets (`893-894`) and solid stream offsets (`1157-1158`).
   - Reject unknown reserved flag bits: `hdr_flags & !0x0f != 0`, `bflags[i] & !0x07 != 0`, `cf & !0x07 != 0`, and reject `(hdr_flags & 0x08) != 0` when `nb == 0`.
   - In `reader.rs:153-160`, validate `trailer.footer_raw_len as usize == fbytes.len()` on the `TFSC` path as well.
 
-#### [ ] M3 — Unchecked Trailing Bytes & Reserved Flags in `JSHD` and `col_enc` Decoders
+#### [x] M3 — Unchecked Trailing Bytes & Reserved Flags in `JSHD` and `col_enc` Decoders
 - **Location:** `crates/tfs-core/src/transform/json_tree.rs:2468-2472`; `crates/tfs-core/src/transform/col_enc.rs:2474-2496, 2683-2695`
 - **Fix Strategy:**
   - In `decode_json_tree_bounded`: reject `pos != buf.len()` and `dctx.op_pos != dctx.op_stream.len()`.
   - In `col_enc::decode_single_with_ref`: reject `HexBinary` `flags & !0x0f != 0`, `uuid_hyphens && fixed_hex_chars != 32`, and `Float64` `flags & !0x07 != 0`.
 
-#### [ ] M4 — Step 4a Medium-JSON Solid Coalescing Peak RAM Under `--mem-budget`
+#### [x] M4 — Step 4a Medium-JSON Solid Coalescing Peak RAM Under `--mem-budget`
 - **Location:** `crates/tfs-core/src/container/writer.rs:1951-2061`
 - **Fix Strategy:**
   - When `opts.mem_budget_bytes.is_some()` (or `plan.effective_jobs == 1`), compress `jshd_solid` and `raw_solid` sequentially instead of `rayon::join` (avoids 2× codec working-set spike) and drop `jshd_solid`/`raw_solid` immediately after each compress call before compressing the other (actually: compress `jshd_solid`, drop `jshd_solid`, compress `raw_solid`, drop `raw_solid`!).
   - When `grp.len() == 1` in `medium_json_by_ext`, push that lone file to `other_medium` instead of running the solid-coalesce path (avoids double-compressing a 1-file group).
 
-#### [ ] M5 — Python Binding API Inconsistencies (`globs=` Handling & `bool`-as-`int` Coercion)
+#### [x] M5 — Python Binding API Inconsistencies (`globs=` Handling & `bool`-as-`int` Coercion)
 - **Location:** `crates/tfs-py/src/lib.rs:565, 732-735, 896, 953, 958, 1022`
 - **Fix Strategy:**
   - Accept `str | Iterable[str]` via `extract_globs` consistently across `tfs.unpack(globs=...)`, `arc.wc(globs=...)`, and `arc.grep(globs=...)` (matching `arc.list(glob=...)`).
@@ -152,13 +152,13 @@
 
 ### Low / UX
 
-#### [ ] L1 — Transform Name Consistency (`json` vs `json_tree`) & Missing `"close"` in `tfs help --json`
+#### [x] L1 — Transform Name Consistency (`json` vs `json_tree`) & Missing `"close"` in `tfs help --json`
 - **Location:** `crates/tfs-cli/src/main.rs:80, 1013, 1157-1165`
 - **Fix Strategy:**
   - Update `tfs help transforms` to clearly document `json` (alias `json_tree`; reported as `json_tree` in `tfs info`) and include `json_tree` or alias clarity without breaking existing CLI/Python names.
   - Add `"close"` to `python_api.archive_methods` in `cli_schema_json()` (`main.rs:1013`).
 
-#### [ ] L2 — `--integrity block` Reporting on 0-Block-Hash Archives & `EntrySummary::from_entry` Footgun
+#### [x] L2 — `--integrity block` Reporting on 0-Block-Hash Archives & `EntrySummary::from_entry` Footgun
 - **Location:** `crates/tfs-core/src/container/writer.rs:2022-2054, 2428-2433`; `crates/tfs-core/src/ops/mod.rs:153-164`
 - **Fix Strategy:**
   - If `opts.integrity_mode == IntegrityMode::Block` and `block_sha256.is_empty()` (e.g., single-file archive or no multi-file raw solid blocks), downgrade effective catalog `integrity_mode` to `IntegrityMode::File` so `tfs info` accurately reflects that 100% of entries have per-file SHA-256.

@@ -2382,6 +2382,579 @@ fn v2_cli_integrity_block_and_transform_json() {
     let _ = fs::remove_dir_all(&td);
 }
 
+// ============================================================================
+// V0.2 ADVERSARIAL AUDIT ISOLATED SUBPROCESS & DOC TESTS (C2-C5, H5, M1, L1)
+// ============================================================================
+
+fn write_tfsc_cli_archive(path: &Path, blocks_data: &[u8], meta_raw: &[u8], tail_raw: &[u8]) {
+    let mut env = Vec::new();
+    env.extend_from_slice(b"TFSC");
+    env.push(1);
+    env.push(0);
+    env.extend_from_slice(&(meta_raw.len() as u32).to_le_bytes());
+    env.extend_from_slice(&(meta_raw.len() as u32).to_le_bytes());
+    env.extend_from_slice(meta_raw);
+    env.extend_from_slice(tail_raw);
+
+    let mut f = File::create(path).unwrap();
+    let hdr = ArchiveHeader {
+        version: FORMAT_VERSION,
+        flags: 0,
+    };
+    f.write_all(&hdr.to_bytes()).unwrap();
+    f.write_all(blocks_data).unwrap();
+    let footer_offset = (HEADER_LEN + blocks_data.len()) as u64;
+    let footer_crc32 = crc32fast::hash(&env);
+    f.write_all(&env).unwrap();
+    let trailer = ArchiveTrailer {
+        footer_offset,
+        footer_comp_len: env.len() as u64,
+        footer_raw_len: env.len() as u32,
+        footer_crc32,
+        footer_codec_tag: FOOTER_CODEC_STORE,
+    };
+    f.write_all(&trailer.to_bytes()).unwrap();
+}
+
+fn cli_push_lp(b: &[u8], out: &mut Vec<u8>) {
+    write_varint(b.len() as u64, out);
+    out.extend_from_slice(b);
+}
+
+#[cfg(unix)]
+fn run_tfs_ulimit_timeout(
+    args: &[&str],
+    vmem_kib: Option<u64>,
+    stack_kib: Option<u64>,
+    timeout: Duration,
+) -> Result<Output, String> {
+    let mut prefix = String::new();
+    if let Some(v) = vmem_kib {
+        prefix.push_str(&format!("ulimit -v {v}; "));
+    }
+    if let Some(s) = stack_kib {
+        prefix.push_str(&format!("ulimit -s {s}; "));
+    }
+    prefix.push_str("exec \"$@\"");
+
+    let mut cmd = Command::new("bash");
+    cmd.arg("-c").arg(&prefix).arg("_").arg(tfs_bin()).args(args);
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn limited tfs");
+    let mut out_pipe = child.stdout.take().unwrap();
+    let mut err_pipe = child.stderr.take().unwrap();
+    let out_t = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let _ = out_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let err_t = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let _ = err_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            let stdout = out_t.join().unwrap_or_default();
+            let stderr = err_t.join().unwrap_or_default();
+            return Ok(Output {
+                status,
+                stdout,
+                stderr,
+            });
+        }
+        if start.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_t.join();
+            let _ = err_t.join();
+            return Err(format!("tfs {:?} timed out after {:?}", args, timeout));
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn v2_c2_deep_horizdiff_chain_does_not_stack_overflow() {
+    use tfs_core::transform::col_enc::zigzag_encode;
+
+    let td = temp_dir("v2_c2");
+    let arc = td.join("chain.tfs");
+    let n_cols = 100_000usize;
+
+    let meta = TabularMeta {
+        delimiter: b',',
+        col_names: (0..n_cols).map(|i| format!("c{i}")).collect(),
+        has_header: false,
+        num_rows: 1,
+        default_eol: Eol::Lf,
+        preamble: vec![],
+        non_default_eols: vec![],
+        ragged_rows: vec![],
+        semantic: false,
+        header_row: None,
+    };
+    let mut meta_cbor = Vec::new();
+    ciborium::into_writer(&meta, &mut meta_cbor).unwrap();
+
+    let mut blk = Vec::new();
+    let mut streams: Vec<(String, usize, usize)> = Vec::with_capacity(n_cols);
+    for i in 0..n_cols {
+        let off = blk.len();
+        if i + 1 < n_cols {
+            blk.push(10); // HorizDiff
+            write_varint(1, &mut blk);
+            write_varint((i + 1) as u64, &mut blk);
+            blk.extend_from_slice(&[0, 0, 0, 0]);
+        } else {
+            blk.push(4); // IntRaw
+            write_varint(1, &mut blk);
+            write_varint(zigzag_encode(42), &mut blk);
+        }
+        streams.push((format!("col:{i}"), off, blk.len() - off));
+    }
+    let blk_crc = crc32fast::hash(&blk);
+    let raw_size = (n_cols * 3) as u64; // "42," * (n_cols-1) + "42\n"
+
+    let mut m = vec![0u8, 0x04];
+    write_varint(1, &mut m);
+    cli_push_lp(b"tfs-c2", &mut m);
+    write_varint(0, &mut m);
+    cli_push_lp(b"store", &mut m);
+    write_varint(1, &mut m);
+    write_varint(zigzag_encode(HEADER_LEN as i64), &mut m);
+    write_varint(blk.len() as u64, &mut m);
+    write_varint(blk.len() as u64, &mut m);
+    write_varint(0, &mut m);
+    write_varint(1, &mut m);
+    write_varint(0, &mut m);
+    write_varint(1, &mut m);
+    write_varint(1, &mut m);
+    m.push(0);
+    write_varint(1, &mut m);
+    write_varint(1, &mut m);
+    m.push(1);
+    write_varint(0, &mut m);
+    cli_push_lp(b"chain.csv\n", &mut m);
+    write_varint(raw_size, &mut m);
+    write_varint(1, &mut m);
+    write_varint(0, &mut m);
+    write_varint(1, &mut m);
+    write_varint(1, &mut m);
+    write_varint(0o644, &mut m);
+    write_varint(1, &mut m);
+    m.push(0);
+    write_varint(1, &mut m);
+    m.push(0); // Tabular + Strict
+    write_varint(1, &mut m);
+    write_varint(0, &mut m);
+    write_varint(1, &mut m);
+    m.push(2); // complex chunk
+    write_varint(1, &mut m);
+    write_varint(1, &mut m); // 1 chunk
+    m.extend_from_slice(&[0x01, 1]); // has_meta, Tabular
+    write_varint(0, &mut m);
+    write_varint(raw_size, &mut m);
+    write_varint(0, &mut m);
+    write_varint(1, &mut m);
+    cli_push_lp(&meta_cbor, &mut m);
+    write_varint(n_cols as u64, &mut m);
+    for (role, off, slen) in &streams {
+        cli_push_lp(role.as_bytes(), &mut m);
+        write_varint(0, &mut m);
+        write_varint(*off as u64, &mut m);
+        write_varint(*slen as u64, &mut m);
+    }
+
+    let mut tail = Vec::new();
+    tail.extend_from_slice(&blk_crc.to_le_bytes());
+    tail.extend_from_slice(&[0u8; 32]);
+    write_tfsc_cli_archive(&arc, &blk, &m, &tail);
+
+    // Must NOT crash with SIGABRT (stack overflow) under 8 MiB stack!
+    let out_cat = run_tfs_ulimit_timeout(
+        &["cat", arc.to_str().unwrap()],
+        None,
+        Some(8192),
+        Duration::from_secs(10),
+    )
+    .expect("C2 cat timed out");
+    assert_eq!(
+        out_cat.status.code(),
+        Some(0),
+        "C2: tfs cat on 100k HorizDiff chain crashed/failed: status={:?}, stderr={}",
+        out_cat.status,
+        String::from_utf8_lossy(&out_cat.stderr)
+    );
+    assert_eq!(out_cat.stdout.len(), n_cols * 3);
+
+    let out_q = run_tfs_ulimit_timeout(
+        &["query", arc.to_str().unwrap(), "-s", "c0"],
+        None,
+        Some(8192),
+        Duration::from_secs(10),
+    )
+    .expect("C2 query timed out");
+    assert_eq!(
+        out_q.status.code(),
+        Some(0),
+        "C2: tfs query -s c0 on 100k HorizDiff chain crashed/failed: status={:?}, stderr={}",
+        out_q.status,
+        String::from_utf8_lossy(&out_q.stderr)
+    );
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[cfg(unix)]
+#[test]
+fn v2_c3_tfsc_frontcode_path_amplification_rejected_cleanly() {
+    let td = temp_dir("v2_c3");
+    let arc = td.join("tfsc_bomb.tfs");
+    let ne = 50_000usize;
+    let prefix_len = 32_768usize;
+
+    let mut m = vec![0u8, 0x04];
+    write_varint(1, &mut m);
+    cli_push_lp(b"tfs-c3", &mut m);
+    write_varint(0, &mut m);
+    cli_push_lp(b"store", &mut m);
+    write_varint(0, &mut m); // 0 blocks
+    write_varint(ne as u64, &mut m);
+    m.push(1); // no_nl
+    write_varint(0, &mut m);
+    for _ in 1..ne {
+        write_varint(prefix_len as u64, &mut m);
+    }
+    let mut sufs = vec![b'a'; prefix_len];
+    sufs.push(b'\n');
+    for i in 1..ne {
+        sufs.extend_from_slice(format!("{i}\n").as_bytes());
+    }
+    cli_push_lp(&sufs, &mut m);
+    m.extend(std::iter::repeat(0u8).take(ne)); // raw_sizes=0
+    write_varint(1, &mut m);
+    write_varint(0, &mut m);
+    write_varint(ne as u64, &mut m);
+    write_varint(1, &mut m);
+    write_varint(0o644, &mut m);
+    write_varint(ne as u64, &mut m);
+    m.push(0); // line_count none
+    write_varint(1, &mut m);
+    m.push(7 << 1);
+    write_varint(ne as u64, &mut m);
+    write_varint(0, &mut m); // dedup
+    write_varint(1, &mut m);
+    m.push(0);
+    write_varint(ne as u64, &mut m);
+
+    let tail = vec![0u8; 32 * ne];
+    write_tfsc_cli_archive(&arc, b"", &m, &tail);
+
+    // Under 512 MiB RLIMIT_AS, must return clean exit 1/2 (NOT SIGABRT)!
+    let out = run_tfs_ulimit_timeout(
+        &["info", arc.to_str().unwrap()],
+        Some(512 * 1024),
+        None,
+        Duration::from_secs(10),
+    )
+    .expect("C3 info timed out");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        matches!(out.status.code(), Some(1) | Some(2)),
+        "C3: expected clean error exit 1/2, got status={:?}, stderr={}",
+        out.status,
+        stderr
+    );
+    assert!(
+        !stderr.contains("memory allocation"),
+        "C3: hit OOM abort: {stderr}"
+    );
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[cfg(unix)]
+#[test]
+fn v2_c4_jshd_col_const_bomb_rejected_without_oom() {
+    use tfs_core::transform::col_enc::zigzag_encode;
+
+    let td = temp_dir("v2_c4");
+    let arc = td.join("jshd_bomb.tfs");
+
+    let n_dcols = 200usize;
+    let mut j = vec![2u8, 0, 0, 0, 0, 0];
+    write_varint(n_dcols as u64, &mut j);
+    for ci in 0..n_dcols {
+        cli_push_lp(format!("k{ci}").as_bytes(), &mut j);
+        j.push(0);
+    }
+    cli_push_lp(&[9], &mut j); // OP_EMPTY_OBJ
+    j.extend_from_slice(&[0, 0, 0, 0]);
+    for _ in 0..(2 + n_dcols) {
+        j.push(3); // COL_CONST
+        write_varint(16_000_000, &mut j);
+        cli_push_lp(b"a", &mut j);
+    }
+    let blk_crc = crc32fast::hash(&j);
+
+    let mut m = vec![0u8, 0x04];
+    write_varint(1, &mut m);
+    cli_push_lp(b"tfs-c4", &mut m);
+    write_varint(0, &mut m);
+    cli_push_lp(b"store", &mut m);
+    write_varint(1, &mut m);
+    write_varint(zigzag_encode(HEADER_LEN as i64), &mut m);
+    write_varint(j.len() as u64, &mut m);
+    write_varint(j.len() as u64, &mut m);
+    write_varint(0, &mut m);
+    write_varint(1, &mut m);
+    write_varint(0, &mut m);
+    write_varint(1, &mut m);
+    write_varint(1, &mut m);
+    m.push(0);
+    write_varint(1, &mut m);
+    write_varint(1, &mut m);
+    m.push(1);
+    write_varint(0, &mut m);
+    cli_push_lp(b"a.json\n", &mut m);
+    write_varint(2, &mut m); // raw_size = 2
+    write_varint(1, &mut m);
+    write_varint(0, &mut m);
+    write_varint(1, &mut m);
+    write_varint(1, &mut m);
+    write_varint(0o644, &mut m);
+    write_varint(1, &mut m);
+    m.push(0);
+    write_varint(1, &mut m);
+    m.push(2 << 1); // Json + Strict
+    write_varint(1, &mut m);
+    write_varint(0, &mut m);
+    write_varint(1, &mut m);
+    m.push(2);
+    write_varint(1, &mut m);
+    write_varint(1, &mut m);
+    m.extend_from_slice(&[0, 5]); // cf=0, JsonTree
+    write_varint(0, &mut m);
+    write_varint(2, &mut m);
+    write_varint(0, &mut m);
+    write_varint(0, &mut m);
+    write_varint(1, &mut m);
+    cli_push_lp(b"jshd", &mut m);
+    write_varint(0, &mut m);
+    write_varint(0, &mut m);
+    write_varint(j.len() as u64, &mut m);
+
+    let mut tail = Vec::new();
+    tail.extend_from_slice(&blk_crc.to_le_bytes());
+    tail.extend_from_slice(&[0u8; 32]);
+    write_tfsc_cli_archive(&arc, &j, &m, &tail);
+
+    let out = run_tfs_ulimit_timeout(
+        &["cat", arc.to_str().unwrap()],
+        Some(512 * 1024),
+        None,
+        Duration::from_secs(10),
+    )
+    .expect("C4 cat timed out");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        matches!(out.status.code(), Some(1) | Some(2)),
+        "C4: expected clean error exit 1/2, got status={:?}, stderr={}",
+        out.status,
+        stderr
+    );
+    assert!(
+        !stderr.contains("alloc") && !stderr.contains("memory"),
+        "C4: attempted giant allocation instead of rejecting on budget: {stderr}"
+    );
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[cfg(unix)]
+#[test]
+fn v2_c5_float64_const_plane_bomb_rejected_without_oom() {
+    use tfs_core::transform::col_enc::zigzag_encode;
+
+    let td = temp_dir("v2_c5");
+    let arc = td.join("f64_bomb.tfs");
+
+    let mut f64_s = vec![11u8];
+    write_varint(16_000_000, &mut f64_s);
+    f64_s.extend_from_slice(&[0, 0, 1]);
+    for b in 1.0f64.to_be_bytes() {
+        f64_s.push(1);
+        f64_s.push(b);
+    }
+    let blk_crc = crc32fast::hash(&f64_s);
+
+    let meta = TabularMeta {
+        delimiter: b',',
+        col_names: vec!["x".into()],
+        has_header: false,
+        num_rows: 16_000_000,
+        default_eol: Eol::Lf,
+        preamble: vec![],
+        non_default_eols: vec![],
+        ragged_rows: vec![],
+        semantic: false,
+        header_row: None,
+    };
+    let mut meta_cbor = Vec::new();
+    ciborium::into_writer(&meta, &mut meta_cbor).unwrap();
+
+    let mut m = vec![0u8, 0x04];
+    write_varint(1, &mut m);
+    cli_push_lp(b"tfs-c5", &mut m);
+    write_varint(0, &mut m);
+    cli_push_lp(b"store", &mut m);
+    write_varint(1, &mut m);
+    write_varint(zigzag_encode(HEADER_LEN as i64), &mut m);
+    write_varint(f64_s.len() as u64, &mut m);
+    write_varint(f64_s.len() as u64, &mut m);
+    write_varint(0, &mut m);
+    write_varint(1, &mut m);
+    write_varint(0, &mut m);
+    write_varint(1, &mut m);
+    write_varint(1, &mut m);
+    m.push(0);
+    write_varint(1, &mut m);
+    write_varint(1, &mut m);
+    m.push(1);
+    write_varint(0, &mut m);
+    cli_push_lp(b"f.csv\n", &mut m);
+    write_varint(16, &mut m); // raw_size = 16
+    write_varint(1, &mut m);
+    write_varint(0, &mut m);
+    write_varint(1, &mut m);
+    write_varint(1, &mut m);
+    write_varint(0o644, &mut m);
+    write_varint(1, &mut m);
+    m.push(0);
+    write_varint(1, &mut m);
+    m.push(0); // Tabular + Strict
+    write_varint(1, &mut m);
+    write_varint(0, &mut m);
+    write_varint(1, &mut m);
+    m.push(2);
+    write_varint(1, &mut m);
+    write_varint(1, &mut m);
+    m.extend_from_slice(&[0x01, 1]); // has_meta, Tabular
+    write_varint(0, &mut m);
+    write_varint(16, &mut m);
+    write_varint(0, &mut m);
+    write_varint(16_000_000, &mut m);
+    cli_push_lp(&meta_cbor, &mut m);
+    write_varint(1, &mut m);
+    cli_push_lp(b"col:0", &mut m);
+    write_varint(0, &mut m);
+    write_varint(0, &mut m);
+    write_varint(f64_s.len() as u64, &mut m);
+
+    let mut tail = Vec::new();
+    tail.extend_from_slice(&blk_crc.to_le_bytes());
+    tail.extend_from_slice(&[0u8; 32]);
+    write_tfsc_cli_archive(&arc, &f64_s, &m, &tail);
+
+    let out = run_tfs_ulimit_timeout(
+        &["cat", arc.to_str().unwrap()],
+        Some(300 * 1024),
+        None,
+        Duration::from_secs(10),
+    )
+    .expect("C5 cat timed out");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        matches!(out.status.code(), Some(1) | Some(2)),
+        "C5: expected clean error exit 1/2, got status={:?}, stderr={}",
+        out.status,
+        stderr
+    );
+    assert!(
+        !stderr.contains("alloc") && !stderr.contains("memory"),
+        "C5: Float64 bomb attempted giant allocation before bounds check: {stderr}"
+    );
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn v2_h5_m1_l1_readme_help_commands_version_and_schema() {
+    // H5: Every `tfs help <topic>` referenced in README.md must succeed!
+    let readme_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("README.md");
+    let readme = fs::read_to_string(&readme_path).expect("read README.md");
+
+    // Extract tokens following `tfs help ` in README (handles `tfs help foo` and `tfs help a|b|c`)
+    let mut topics_tested = 0usize;
+    for line in readme.lines() {
+        let mut rest = line;
+        while let Some(idx) = rest.find("tfs help ") {
+            let after = &rest[idx + "tfs help ".len()..];
+            let token: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '|'))
+                .collect();
+            if !token.is_empty() && !token.starts_with('-') {
+                for topic in token.split('|') {
+                    if topic.is_empty() || topic == "COMMAND" || topic == "TOPIC" {
+                        continue;
+                    }
+                    let out = Command::new(tfs_bin())
+                        .args(["help", topic])
+                        .output()
+                        .unwrap();
+                    assert!(
+                        out.status.success(),
+                        "H5: README cites broken command `tfs help {topic}`: stderr={}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    topics_tested += 1;
+                }
+            }
+            rest = after;
+        }
+    }
+    assert!(topics_tested > 0, "H5: expected to test at least one `tfs help` topic from README.md");
+
+    // M1: Version must be 0.2.0
+    let ver = Command::new(tfs_bin()).arg("--version").output().unwrap();
+    assert!(ver.status.success());
+    let ver_s = String::from_utf8(ver.stdout).unwrap();
+    assert!(
+        ver_s.contains("0.2.0"),
+        "M1: expected tfs --version to contain 0.2.0, got: {ver_s:?}"
+    );
+
+    // L1: `tfs help --json` has version 0.2.0 and `"close"` in `python_api.archive_methods`
+    let hj = Command::new(tfs_bin()).args(["help", "--json"]).output().unwrap();
+    assert!(hj.status.success());
+    let schema: serde_json::Value = serde_json::from_slice(&hj.stdout).unwrap();
+    assert_eq!(schema["version"], "0.2.0", "M1: help --json version mismatch");
+    let methods = schema["python_api"]["archive_methods"].as_array().unwrap();
+    assert!(
+        methods.iter().any(|m| m == "close"),
+        "L1: `close` missing from help --json python_api.archive_methods: {methods:?}"
+    );
+
+    // L1: `tfs help transforms` clearly mentions `json_tree`
+    let ht = Command::new(tfs_bin()).args(["help", "transforms"]).output().unwrap();
+    assert!(ht.status.success());
+    let ht_s = String::from_utf8(ht.stdout).unwrap();
+    assert!(
+        ht_s.contains("json_tree"),
+        "L1: `tfs help transforms` does not document `json_tree` alias/info name:\n{ht_s}"
+    );
+}
+
 // Keep BTreeMap import used cleanly if needed
 #[allow(dead_code)]
 fn _dummy(_m: BTreeMap<String, String>) {}

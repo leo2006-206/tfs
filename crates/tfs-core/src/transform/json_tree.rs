@@ -1834,6 +1834,11 @@ fn decode_jshd_column(
                 return Err(TfsError::InvalidFormat("truncated jshd hex hdr".into()));
             }
             let flags = buf[*pos];
+            if (flags & !0x03) != 0 {
+                return Err(TfsError::InvalidFormat(format!(
+                    "unknown jshd hex flags {flags:#x}"
+                )));
+            }
             let byte_len = buf[*pos + 1] as usize;
             *pos += 2;
             let is_uuid = (flags & 1) != 0;
@@ -2364,6 +2369,11 @@ pub fn decode_json_tree_bounded(buf: &[u8], max_out_bytes: usize) -> Result<Vec<
     for _ in 0..total_scalar_cols {
         scalar_cols.push(decode_jshd_column(buf, &mut pos, &mut rem_rows, &mut rem_bytes)?);
     }
+    if pos != buf.len() {
+        return Err(TfsError::InvalidFormat(
+            "trailing unconsumed bytes in jshd payload".into(),
+        ));
+    }
 
     // 5. Reconstruct exact JSON bytes in preorder
     struct DecCtx<'a> {
@@ -2586,6 +2596,11 @@ pub fn decode_json_tree_bounded(buf: &[u8], max_out_bytes: usize) -> Result<Vec<
     dctx.ws.emit(WsSlot::Empty, &mut dctx.out, dctx.max_out)?;
     dctx.decode_node(0, b"", false)?;
     dctx.ws.emit(WsSlot::Trailing, &mut dctx.out, dctx.max_out)?;
+    if dctx.op_pos != dctx.op_stream.len() {
+        return Err(TfsError::InvalidFormat(
+            "trailing unconsumed opcodes in jshd payload".into(),
+        ));
+    }
     Ok(dctx.out)
 }
 

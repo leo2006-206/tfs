@@ -150,6 +150,13 @@ pub struct EntrySummary {
 }
 
 impl EntrySummary {
+    /// Build an `EntrySummary` from a standalone `EntryDesc`.
+    ///
+    /// Prefer [`EntrySummary::from_archive`] so entries under `--integrity block`
+    /// accurately report `sha256: None` instead of zeroed placeholder hashes.
+    #[deprecated(
+        note = "use EntrySummary::from_archive to preserve nullable sha256 under --integrity block"
+    )]
     pub fn from_entry(index: usize, e: &EntryDesc) -> Self {
         Self {
             index,
