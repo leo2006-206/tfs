@@ -1,0 +1,116 @@
+# Research Directions & Falsifiable Hypothesis Backlog
+
+**Status:** Phase 1 SOTA Complete (2026-12-16) — Ready for Phase 2 Hypothesis Selection & Controlled Prototyping
+**Evidence Base:** [SOTA_REPORT.md](../sota_study/SOTA_REPORT.md) + 6 persisted track source files in `../sota_study/sources/`
+**Rule of Judgment:** Every hypothesis below has an explicit **success criterion**, **kill/failure criterion**, and **mandatory byte-exactness gate** (`decode(encode(x)) == x`, SHA-256 verified) evaluated across `lz4`, `zstd -3`, `xz -6`, and `store`. Negative results are logged as permanent findings.
+
+---
+
+## Expanded Map of 8 Research Directions
+
+| # | Direction | Origin | Core Thesis | Priority |
+|---|---|---|---|---|
+| **D1** | **Sub-ms Multi-Tier Format Detection & Sub-File Segmentation** | User Guess #1 (Expanded) | Detect non-JSONL JSON/XML/YAML/Diffs/Code + mid-file format/entropy shifts & embedded Base64/Hex/JSON in <1 ms via a 3-tier deterministic cascade (no per-file ML on hot path). | High |
+| **D2** | **Sub-Token, Parser-Free Numeric & Composite String Decomposition** | User Guess #2 (Expanded) | Replace brittle whole-line/whole-cell models with **Denum**-style numeric isolation, **LogFold** delimiter skeletons, **PIDS** composite CSV splitting, and lossless lexer token splitting. | **Very High** |
+| **D3** | **Bounded Semi-Structured Shredding + Recursive Peeling (JSON & Agent Transcripts)** | User Guess #2 (Expanded) | Extend JSONL shredding to pretty-printed JSON and heterogeneous AI agent transcripts via ClickHouse/Variant hot-paths + exact formatting sidecars + embedded code/prose lanes. | **Very High** |
+| **D4** | **Horizontal Cross-Column Correlation & Parametric Numeric Models** | **New (Director)** | Exploit intra-row cross-column correlations (**Corra** horizontal diffs / soft FDs) + **LeCo** piecewise linear trends + **ALP/Pco**-inspired modes + `bytedelta` with zero row reordering. | **Very High** |
+| **D5** | **1% Stratified Sampling Cost Models & Backend-Aware Coupling** | **New (Director)** | Replace full double-compression guardrails with **BtrBlocks 1% contiguous-run sampling** (~1.2% time cost) + codec-specific profiles (`lz4` vs `zstd` vs `xz` vs `store`, plus Zstd Sequence Producer study). | **Very High** |
+| **D6** | **Cross-File Similarity Ordering & Small-File Swarm Clustering** | **New (Director)** | Replace `(kind, ext)` ordering in solid blocks with **Odess CDS / Nilsimsa similarity ordering** (DwarFS-style) to close the gap vs `tar \| zstd` on small-file swarms & JSONL history bundles. | High |
+| **D7** | **Reversible Chunked Row Reordering with Run-Compressed Permutations** | **New (Director)** | Stable-bucket rows by template/schema/key inside bounded chunks ($N \le 65{,}536$), compressing the $k$-run inverse permutation via run-aware/Elias-Fano coding only when net savings exceed permutation cost. | Medium |
+| **D8** | **Composable Typed Transform DAG + Automated Evolutionary Discovery Loop** | **New (Director / Long-Term Goal)** | Refactor preprocessors into composable typed micro-transforms (online lightweight OpenZL paradigm) and build a held-out Pareto evolutionary harness (**ShinkaEvolve/OpenEvolve**-style) to discover novel transforms & cost models automatically. | High (Foundational) |
+
+---
+
+## Initial Falsifiable Hypotheses (Candidate Phase 2 Experiments)
+
+### H1 (D5 — Fast Guardrail & Backend Calibration): 1% Stratified Contiguous-Run Trial Probing
+- **Hypothesis:** Replacing `tfs`'s full-chunk double-compression guardrail with a **BtrBlocks-style 1% contiguous-run sample** (e.g., 8–10 contiguous 4–8 KB slices per 4 MB chunk) trial-compressed with the active backend (or fast `zstd -1`/`lz4` proxy) will recover **+25%–50% pack throughput** on large files (`aco_none_1.csv`, `seq_a1.2.csv`, `s14.txt`) while staying within **≤1.5%** of full-guardrail compression ratio and keeping **0** raw-prose/binary regressions.
+- **Kill / Negative Result Criterion:** If sampling mispredicts on >5% of chunks or loses >2% average ratio on Tier A/B mixed corpora, document why and test hybrid 2-stage sampling (fast stats + larger sample on borderline chunks).
+
+### H2 (D4 — Horizontal Cross-Column Decorrelation): Corra-Style Lightweight Intra-Row Diffs
+- **Hypothesis:** Adding a fast 1%-sampled horizontal correlation detector inside `Tabular` (testing column pairs for integer/fixed-decimal differences `col_B - col_A` such as OHLC `high-open`, `low-open`, `close-open`, or `end_ts - start_ts`, plus high-purity functional dependencies `col_A -> col_B` with exception lane) will improve `market_ohlcv.csv` and `aco_none_1.csv` compression ratios by **≥10%–25%** under `zstd -3` and `xz -6` at **<10% pack-time overhead**, with zero row permutation overhead.
+- **Kill / Negative Result Criterion:** If `zstd -3` / `xz -6` already captures cross-column correlations nearly as well after vertical delta coding (net gain <3%), log the negative result and test specifically on unsorted/random-order tables where vertical deltas fail.
+
+### H3 (D2 — Universal Sub-Token / Parser-Free Preprocessing): Denum + LogFold Hybrid Transform
+- **Hypothesis:** A parser-free **Numeric Isolation + Delimiter-Skeleton Sub-Token** transform (inspired by Denum + LogFold + PIDS, with exact leading-zero/format sidecar bits) will unlock strict byte-exact compression wins (**≥10%–25% better than raw `zstd -3`**) on datasets where current `tfs` falls back to `raw` (`Xorg.0.log`, `ieee_oui.csv`, `s14x.txt`) at **≥100 MB/s** in Rust, while outperforming rigid full-line `log_template` on multi-line/messy logs.
+- **Kill / Negative Result Criterion:** If exact surface-form sidecars (whitespace/delimiters/leading zeros) consume more bytes than numeric delta savings on `ieee_oui.csv` or `Xorg.0.log`, measure the exact bit budget breakdown to identify which token classes pay off.
+
+### H4 (D3 + D1 — Semi-Structured Generalization): Pretty-Printed JSON & Agent Transcript Peeling
+- **Hypothesis:** Extending format detection + shredding to handle (a) pretty-printed multi-line JSON objects/arrays (`vscode_telemetry_core.json`, `iso_639-3.json`) with RLE indentation/skeleton sidecars, and (b) heterogeneous nested AI agent JSONL transcripts (`claude_session.jsonl`, `agy_transcript_full.jsonl`) via ClickHouse-style bounded hot paths + recursive splitting of embedded code/JSON/Base64 strings will achieve **≥15%–35% smaller archives than raw `zstd -3`** where `tfs` currently falls back to `raw`.
+- **Kill / Negative Result Criterion:** If natural prose inside `claude_session.jsonl` dominates >70% of compressed bytes so envelope shredding gains <5%, measure byte share per field class (envelope vs tool JSON vs code vs prose) to direct effort toward prose/code transforms (static BPE/lexer) or cross-file similarity clustering instead.
+
+### H5 (D6 — Cross-File Swarm Ordering): Odess CDS / Nilsimsa Similarity Sorting in Solid Blocks
+- **Hypothesis:** Ordering files inside `tfs` solid blocks by lightweight **Gear-hash Content-Defined Sampling (Odess) or Nilsimsa similarity signatures** instead of `(kind, ext)` + path order will close most or all of the gap against `tar | zstd -3` on `synth/project_tree/` (currently `3.70x` vs `5.88x`) and `rsi_ai_history` (currently `6.59x` vs `10.92x`) while keeping O(1) random-access `tfs ls` and bounded 2–4 MB block granularity.
+- **Kill / Negative Result Criterion:** If block-size splitting (2 MB cap) rather than file ordering is the primary cause of the gap vs monolithic `tar | zstd`, isolate ordering vs block-size vs dict-training in an ablation matrix.
+
+### H6 (D4 — Parametric Numeric Modeling): LeCo Piecewise Linear Residual vs. Delta+ByteDelta
+- **Hypothesis:** Replacing or augmenting `IntDelta`/`FixedDecDelta` with **LeCo**-style segmented linear trend residuals (plus `Blosc2`-style `byte-shuffle + bytedelta` on binary numeric lanes) will outperform 1st-order delta + `zstd -3` on smooth scientific/time-series/coordinate streams (`seq_a1.2.csv`, `aco_none_1.csv`, `s14.txt`) by **≥5%–15%** without degrading decode speed.
+- **Kill / Negative Result Criterion:** If 1st/2nd-order byte-aligned delta + `zstd` FSE already matches LeCo within <2% (since `zstd` compresses constant deltas nearly as well as linear slopes), record where LeCo wins only on `store`/`lz4` vs `zstd`/`xz`.
+
+### H7 (D7 — Reversible Bucketed Row Reordering): Break-Even Ablation on Unsorted Logs & CSVs
+- **Hypothesis:** Stable bucketing of rows by template/low-cardinality key inside 64K-row chunks with run-compressed inverse permutations will yield net **≥15%–30% total size reduction** (including permutation vector) on unsorted logs/coords/CSVs (`s14x.txt`, shuffled `saas_analytics.csv`, mixed logs) while automatically abstaining on already-sorted or short-line files via the break-even estimator.
+- **Kill / Negative Result Criterion:** If permutation overhead consistently outweighs clustering gains once `zstd` uses its native sliding window, establish the exact empirical break-even curve `(bytes_per_row, bucket_count k, row_count N)`.
+
+### H8 (D8 — Autonomous Discovery Loop Prototype): Held-Out Multi-Corpus Pareto Harness
+- **Hypothesis:** Wrapping a composable Rust/Python micro-transform sandbox inside a **ShinkaEvolve/OpenEvolve-style** evolutionary loop—enforcing hard Stage-1 byte-exactness + fuzzing, multi-codec Pareto fitness (`lz4`, `zstd`, `xz`), and a strict train vs. held-out dataset split (Tier A + synthetic + held-out real files)—can autonomously discover non-obvious transform combinations or cost-model heuristics that beat our hand-crafted `tfs` v1 baseline on held-out corpora without overfitting.
+- **Kill / Negative Result Criterion:** If evolved candidates overfit training corpora (gain >5% on train, <0% on held-out), diagnose overfitting mechanisms and tighten corpus diversity / complexity penalties.
+
+---
+
+## Explicitly Deprioritized Dead Ends (from SOTA Evidence)
+- **Online neural / LLM lossless text compressors** (`LLMZip`, `FineZip`, `NNCP`, `TRACE`, `DZip`): 4–7 orders of magnitude below CLI CPU throughput; serial arithmetic decode.
+- **Heavy relational ML models** (`Squish` ~0.23 MB/s, `DeepSqueeze` ~0.59 MB/s): 200×–400× below >100 MB/s budget.
+- **Naive byte/bit-plane shuffling on variable-length UTF-8 or Base64 text**: breaks character boundaries and increases entropy.
+- **Unaligned sub-byte bit-packing directly upstream of `lz4`/`zstd`**: defeats byte-aligned LZ77 match-finders (only valid for `store` or standalone codecs).
+- **Per-file neural content detection (`Magika` ~5 ms/file) on the hot streaming path**: viable only as an optional tie-breaker for large ambiguous files, never for 1,000-file swarms or streaming chunks.
+
+
+---
+
+## Post-`exp_001` Backlog Updates (Evidence-Anchored Re-Ranking & New Hypotheses)
+
+Based on `exp_001` Residual Byte-Budget X-Ray (`xray_dev.json` + `runs.jsonl`):
+- **Promoted to Top Priority:** `H2` (expanded to cross-scale Corra: **-59.2%/col** measured on OHLC!), `H1` (1% stratified guardrail: confirmed 1.7x–2.5x pack-speed tax!), and new **`H10`** (Reversible Hex/UUID Column Encoder: **45% / 275 KB** of compressed `otel_events.jsonl`!).
+- **Revised / Pivoted:** `H3` pivoted away from length-pooled Denum & 4-lane lexer (both empirically killed in `exp_001`) toward **left-context-keyed numeric bucketing + leading-timestamp extraction**; `H5` deprioritized for `project_tree/` (payload is already 9.11x!) and superseded by **`H11`** (Columnar Catalog Compression) for tiny-file swarms (still valid to test `H5` later on multi-MB JSONL history swarms like `rsi_ai_history`).
+
+### H9 `[Pivot]` (D3 + D1): Two-Regime Pretty-Printed JSON Shredder (Uniform Array + Map-Key Wildcard)
+- **Hypothesis:** A reversible pretty-JSON preprocessor that distinguishes (a) uniform arrays of objects (`iso_639-3.json`, `iso_3166-2.json`: path shredding + RLE indentation sidecar + `FrontCode` on sorted string leaves) from (b) nested dynamic-key maps (`vscode_telemetry_core.json`, `nvidia_supported_gpus.json`: **suffix-key / map-wildcard shredding** collapsing `events.*.*.comment` into ~10 leaf columns + a separate front-coded map-keys stream) will cut `json_pretty` `zstd-3` size by **≥20%–35%** on uniform arrays and **≥10%–20%** on dynamic maps while remaining 100% byte-exact.
+- **Kill Criterion:** If exact whitespace/indentation + key-order sidecars erase gains on dynamic maps (net <5% on `vscode_telemetry_core.json`), restrict pretty-JSON shredding to uniform arrays + high-whitespace (`>20%`) documents.
+
+### H10 `[Exploit]` (D2): Reversible Hex / UUID Binary Column Encoder (in `Tabular` & `Jsonl`)
+- **Hypothesis:** Adding a `HexBinary` (and `HexBinaryDelta` for sorted hex prefixes like MACs) column encoder inside `col_enc` (storing raw decoded bytes + a 1-bit/RLE case-flag + exact outlier lane for non-canonical rows) will cut `otel_events.jsonl` by **≥20%–28%** on top of `tfs-auto` (`10.29x → ~13.0x–14.0x` on `zstd-3`) and unlock strict `Tabular` wins on `ieee_oui.csv` (`+10%`) and Held-Out `ieee_mam.csv` / `ieee_oui36.csv`, at **<5% CPU overhead**.
+- **Kill Criterion:** If total gain on `otel_events.jsonl` is <12% or on `ieee_oui.csv` is <5% under `zstd-3`, log exact byte accounting and diagnose why.
+
+### H11 `[Wildcard]` (D6 / Container Layer): Columnar Catalog Compression for Tiny-File Swarms
+- **Hypothesis:** Replacing row-oriented CBOR map-per-entry catalog serialization with a **columnar catalog layout** (front-coded sorted paths, integer enum tags, delta block/slice offsets, RLE mode/mtime/kind runs) will reclaim ~25–30 KB of structural catalog bloat on `project_tree.tfs` (`3.70x → ~4.4x+` with zero change to SHA-256 guarantees), and pairing it with an optional block-level Merkle integrity mode (instead of 32-byte per-file raw hashes for <4 KB solid-block members) would push `project_tree.tfs` to **~7.5x–8.5x**, beating `tar | zstd` (`5.88x`) while preserving O(1) `tfs ls` and full integrity!
+- **Kill Criterion:** If columnar catalog encoding saves <15 KB on `project_tree.tfs` (or slows `tfs ls` above 10 ms), keep CBOR and investigate catalog zstd level / integer-key CBOR instead.
+
+
+---
+
+## Post-`exp_002` Backlog Updates (2026-12-16)
+- **`H2` (Cross-Scale Corra) & `RawDelim`:** **VALIDATED (`exp_002`)** — ready for future `tfs-core` promotion batch.
+- **`H10` (`HexBinary`):** **VALIDATED WITH REFINEMENT (`exp_002`)** — move `FrontCode` ahead of non-delta `HexBinary` and restrict odd-length non-delta hex to `store`/`lz4` (do not waste a dedicated turn; fold into promotion or next `col_enc` pass).
+- **Scheduling Rule (Max-2-Exploit Quota):** Next experiment (`exp_003`) MUST pivot to an **orthogonal direction** — top candidates: **`H9`** (Two-Regime Pretty-JSON Shredder with Map-Key Wildcard) or **`H1`** (1% Stratified Guardrail) or **`H12`** below.
+
+### H12 `[Pivot]` (D4 + D2): Ryu-Bijective Nullable `f64` Float + `ByteShuffle`/`Delta` Column Encoder
+- **Origin:** Directly motivated by `exp_002` Held-Out diagnosis of `matplotlib_stocks.csv` (15–17-digit variable-precision IEEE-754 floats + `,,,,` nulls currently stuck at `2.70x`).
+- **Hypothesis:** Parsing string columns into IEEE-754 `f64` where `ryu_shortest_string(f) == raw_bytes` (zero formatting sidecar bits for canonical Python/pandas/JSON floats + compact null/outlier bitmap & verbatim lane), then applying `Blosc2`-style **`byte-shuffle + bytedelta`** (or XOR-delta) on the 8-byte float planes, will compress scientific/finance float CSVs (`matplotlib_stocks.csv` and new Dev float benchmark) by **≥20%–40%** over `zstd-3` / `lz4` while unlocking horizontal Corra diffs on arbitrary variable-precision floats!
+- **Kill Criterion:** If Ryu-canonical check rejects >30% of real float cells (creating large outlier overhead) OR `byte-shuffle + bytedelta` gains <8% over raw `zstd-3`, log exact canonical-match rates and pivot to `ALPrd` front-bit splitting.
+
+
+---
+
+## Post-`exp_003` Backlog Updates (2026-12-17)
+- **`H9` (`JSHD` Unified Shape-Collapsed & Map-Key Wildcard JSON Tree Shredder):** **VALIDATED (`exp_003`)** — unconditional win across all 4 codecs on BOTH Dev (`iso_639-3` `15.09x`, `vscode` `11.15x` z3) and blind Held-Out (`nvidia_gpus` `33.80x`, `iso_3166-2` `11.25x` z3) at `177–241 MB/s` Rust encode. Ready for the `tfs-core` promotion batch alongside `exp_002` wins (`RawDelim`, Cross-Scale Corra `HorizDiff`, refined `HexBinary`).
+- **Top Orthogonal Candidates for `exp_004`:**
+  1. **`H1` (`D5` — BtrBlocks 1% Contiguous-Run Stratified Sampling Guardrail + Backend-Aware Decision Model):** Attacks the global `1.7×–2.5×` single-core pack-speed tax across ALL structured niches (`logs`, `tabular`, `jsonl`, `json_pretty`) AND provides the principled backend-aware selector needed for codec-asymmetric encoders (`exp_002` odd-length hex on `store`/`lz4` only; `exp_003` prose dedup on `store`/`lz4` vs `zstd`/`xz`).
+  2. **`H12` (`D4+D2` — Ryu-Bijective Nullable `f64` Float + `ByteShuffle`/`ByteDelta`):** Attacks variable-precision scientific/finance floats with nulls (`matplotlib_stocks.csv` stuck at `2.70x`).
+  3. **`H11` (`D6` — Columnar EOF Catalog Compression for Tiny-File Swarms):** Attacks `project_tree.tfs`'s `107.8 KB` (59.4%) catalog footer overhead.
+
+
+---
+
+## Post-`exp_004` Backlog Updates (2026-12-17)
+- **`H1` (`S3c_amort_4pct_band` Scale-Amortized Stratified Sampling Guardrail):** **VALIDATED (`exp_004`)** — `132/132` (`100.0%`) exact Oracle decision accuracy and `+0.00%B` zero ratio loss across Dev + Bimodal + Blind Held-Out × all 4 codecs, recovering **`4.47×` structured `xz-6` speedup (`9.98×` `tabular_num`, `6.11×` `logs`, `5.83×` `jsonl_events`)** and **`1.28×–1.78×` `zstd-3` speedup**. Ready for `tfs-core` promotion (with `MIN_CHUNK_FOR_SAMPLING = 256 KB`).
+- **Promotion Readiness Milestone:** Five Held-Out-verified breakthroughs (`RawDelim`, Cross-Scale Corra `HorizDiff`, refined `HexBinary`, `JSHD` JSON Tree Shredder, and `S3c` Scale-Amortized Stratified Guardrail) are now ready to integrate into `crates/tfs-core/` (v2 research promotion batch) — OR precede promotion with one more orthogonal experiment (`H12` Ryu-Bijective Nullable `f64` Float + `ByteShuffle`/`ByteDelta` on `D4+D2`, or `H11` Columnar EOF Catalog Compression on `D6`).

@@ -1,0 +1,775 @@
+{
+  "csv": [
+    {
+      "file": "market_ohlcv.csv",
+      "raw_bytes": 7058765,
+      "raw_z3": 2617527,
+      "rows": 120000,
+      "cols": 8,
+      "sum_col_raw_z3": 2100919,
+      "col_stats": [
+        {
+          "col": "vwap",
+          "uniq": 116767,
+          "raw_z3": 467112,
+          "vdelta_z3": 381464,
+          "scale": 4
+        },
+        {
+          "col": "volume",
+          "uniq": 95298,
+          "raw_z3": 369625,
+          "vdelta_z3": 322152,
+          "scale": 0
+        },
+        {
+          "col": "close",
+          "uniq": 28604,
+          "raw_z3": 313203,
+          "vdelta_z3": 272809,
+          "scale": 2
+        },
+        {
+          "col": "open",
+          "uniq": 28604,
+          "raw_z3": 313100,
+          "vdelta_z3": 272814,
+          "scale": 2
+        },
+        {
+          "col": "high",
+          "uniq": 28594,
+          "raw_z3": 312206,
+          "vdelta_z3": 272796,
+          "scale": 2
+        },
+        {
+          "col": "low",
+          "uniq": 28440,
+          "raw_z3": 311964,
+          "vdelta_z3": 272801,
+          "scale": 2
+        },
+        {
+          "col": "ts_epoch",
+          "uniq": 12000,
+          "raw_z3": 13589,
+          "vdelta_z3": 33,
+          "scale": 0
+        },
+        {
+          "col": "ticker",
+          "uniq": 10,
+          "raw_z3": 120,
+          "vdelta_z3": null,
+          "scale": null
+        }
+      ],
+      "corra_horizontal_wins": [
+        {
+          "target": "open",
+          "ref": "high",
+          "base_z3": 272814,
+          "corra_z3": 111274,
+          "saved_bytes": 161540,
+          "pct_col_reduction": 59.2
+        },
+        {
+          "target": "high",
+          "ref": "close",
+          "base_z3": 272796,
+          "corra_z3": 112603,
+          "saved_bytes": 160193,
+          "pct_col_reduction": 58.7
+        },
+        {
+          "target": "low",
+          "ref": "close",
+          "base_z3": 272801,
+          "corra_z3": 111170,
+          "saved_bytes": 161631,
+          "pct_col_reduction": 59.2
+        },
+        {
+          "target": "close",
+          "ref": "high",
+          "base_z3": 272809,
+          "corra_z3": 111245,
+          "saved_bytes": 161564,
+          "pct_col_reduction": 59.2
+        }
+      ],
+      "composite_probes": {
+        "ts_epoch": {
+          "type": "hex_id",
+          "ascii_z3": 13589,
+          "binary_z3": 16320,
+          "binary_delta_z3": 529,
+          "outliers": 0
+        }
+      }
+    },
+    {
+      "file": "saas_analytics.csv",
+      "raw_bytes": 8326752,
+      "raw_z3": 2060462,
+      "rows": 80000,
+      "cols": 11,
+      "sum_col_raw_z3": 1555295,
+      "col_stats": [
+        {
+          "col": "ts_ms",
+          "uniq": 80000,
+          "raw_z3": 311642,
+          "vdelta_z3": 97501,
+          "scale": 0
+        },
+        {
+          "col": "bytes_out",
+          "uniq": 78353,
+          "raw_z3": 283306,
+          "vdelta_z3": 246687,
+          "scale": 0
+        },
+        {
+          "col": "cost_usd",
+          "uniq": 68036,
+          "raw_z3": 266450,
+          "vdelta_z3": 214246,
+          "scale": 6
+        },
+        {
+          "col": "latency_ms",
+          "uniq": 1797,
+          "raw_z3": 149831,
+          "vdelta_z3": 134100,
+          "scale": 0
+        },
+        {
+          "col": "org_id",
+          "uniq": 250,
+          "raw_z3": 146772,
+          "vdelta_z3": null,
+          "scale": null
+        },
+        {
+          "col": "note",
+          "uniq": 5,
+          "raw_z3": 88499,
+          "vdelta_z3": null,
+          "scale": null
+        },
+        {
+          "col": "event_type",
+          "uniq": 6,
+          "raw_z3": 87674,
+          "vdelta_z3": null,
+          "scale": null
+        },
+        {
+          "col": "region",
+          "uniq": 4,
+          "raw_z3": 84115,
+          "vdelta_z3": null,
+          "scale": null
+        },
+        {
+          "col": "plan",
+          "uniq": 4,
+          "raw_z3": 66129,
+          "vdelta_z3": null,
+          "scale": null
+        },
+        {
+          "col": "event_id",
+          "uniq": 80000,
+          "raw_z3": 62193,
+          "vdelta_z3": 23,
+          "scale": 0
+        },
+        {
+          "col": "status_code",
+          "uniq": 5,
+          "raw_z3": 8684,
+          "vdelta_z3": 7412,
+          "scale": 0
+        }
+      ],
+      "corra_horizontal_wins": [],
+      "composite_probes": {}
+    },
+    {
+      "file": "ieee_oui.csv",
+      "raw_bytes": 3018430,
+      "raw_z3": 865723,
+      "rows": 32530,
+      "cols": 4,
+      "sum_col_raw_z3": 802223,
+      "col_stats": [
+        {
+          "col": "Organization Address",
+          "uniq": 19756,
+          "raw_z3": 484220,
+          "vdelta_z3": null,
+          "scale": null
+        },
+        {
+          "col": "Organization Name",
+          "uniq": 18753,
+          "raw_z3": 206764,
+          "vdelta_z3": null,
+          "scale": null
+        },
+        {
+          "col": "Assignment",
+          "uniq": 32527,
+          "raw_z3": 111202,
+          "vdelta_z3": null,
+          "scale": null
+        },
+        {
+          "col": "Registry",
+          "uniq": 1,
+          "raw_z3": 37,
+          "vdelta_z3": null,
+          "scale": null
+        }
+      ],
+      "corra_horizontal_wins": [],
+      "composite_probes": {
+        "Assignment": {
+          "type": "hex_id",
+          "ascii_z3": 111202,
+          "binary_z3": 89497,
+          "binary_delta_z3": 87222,
+          "outliers": 0
+        },
+        "Organization Name": {
+          "type": "tail_token_split",
+          "ascii_z3": 206764,
+          "tail_split_z3": 236347,
+          "delta_bytes": -29583,
+          "last_tok_uniq": 1004
+        },
+        "Organization Address": {
+          "type": "tail_token_split",
+          "ascii_z3": 484220,
+          "tail_split_z3": 500897,
+          "delta_bytes": -16677,
+          "last_tok_uniq": 1
+        }
+      }
+    },
+    {
+      "file": "ieee_iab.csv",
+      "raw_bytes": 381459,
+      "raw_z3": 150335,
+      "rows": 4575,
+      "cols": 4,
+      "sum_col_raw_z3": 141078,
+      "col_stats": [
+        {
+          "col": "Organization Address",
+          "uniq": 4052,
+          "raw_z3": 93007,
+          "vdelta_z3": null,
+          "scale": null
+        },
+        {
+          "col": "Organization Name",
+          "uniq": 3887,
+          "raw_z3": 37466,
+          "vdelta_z3": null,
+          "scale": null
+        },
+        {
+          "col": "Assignment",
+          "uniq": 4575,
+          "raw_z3": 10580,
+          "vdelta_z3": null,
+          "scale": null
+        },
+        {
+          "col": "Registry",
+          "uniq": 1,
+          "raw_z3": 25,
+          "vdelta_z3": null,
+          "scale": null
+        }
+      ],
+      "corra_horizontal_wins": [],
+      "composite_probes": {
+        "Organization Name": {
+          "type": "tail_token_split",
+          "ascii_z3": 37466,
+          "tail_split_z3": 40602,
+          "delta_bytes": -3136,
+          "last_tok_uniq": 355
+        },
+        "Organization Address": {
+          "type": "tail_token_split",
+          "ascii_z3": 93007,
+          "tail_split_z3": 92612,
+          "delta_bytes": 395,
+          "last_tok_uniq": 1
+        }
+      }
+    }
+  ],
+  "logs": [
+    {
+      "file": "Xorg.0.log",
+      "raw_bytes": 60849,
+      "lines": 823,
+      "raw_z3": 10902,
+      "num_tokens": 4352,
+      "denum_probe": {
+        "skel_z3": 6730,
+        "lens_z3": 697,
+        "buckets_delta_z3": 3215,
+        "buckets_raw_z3": 2995,
+        "total_z3": 10642,
+        "ratio_vs_raw": 5.72,
+        "pct_vs_raw_z3": 2.4
+      },
+      "four_lane_lexer_probe": {
+        "class_z3": 2219,
+        "alpha_z3": 5274,
+        "punct_z3": 1390,
+        "ws_z3": 1247,
+        "num_z3": 3912,
+        "total_z3": 14042,
+        "pct_vs_raw_z3": -28.8
+      }
+    },
+    {
+      "file": "dpkg.log",
+      "raw_bytes": 293183,
+      "lines": 3731,
+      "raw_z3": 23433,
+      "num_tokens": 53019,
+      "denum_probe": {
+        "skel_z3": 18877,
+        "lens_z3": 4665,
+        "buckets_delta_z3": 8650,
+        "buckets_raw_z3": 8131,
+        "total_z3": 32192,
+        "ratio_vs_raw": 9.11,
+        "pct_vs_raw_z3": -37.4
+      },
+      "four_lane_lexer_probe": {
+        "class_z3": 11686,
+        "alpha_z3": 16040,
+        "punct_z3": 8151,
+        "ws_z3": 155,
+        "num_z3": 13315,
+        "total_z3": 49347,
+        "pct_vs_raw_z3": -110.6
+      }
+    },
+    {
+      "file": "app_structured.log",
+      "raw_bytes": 6496005,
+      "lines": 60070,
+      "raw_z3": 909976,
+      "num_tokens": 612293,
+      "denum_probe": {
+        "skel_z3": 170363,
+        "lens_z3": 50938,
+        "buckets_delta_z3": 466898,
+        "buckets_raw_z3": 465437,
+        "total_z3": 688199,
+        "ratio_vs_raw": 9.44,
+        "pct_vs_raw_z3": 24.4
+      },
+      "four_lane_lexer_probe": {
+        "class_z3": 56459,
+        "alpha_z3": 163861,
+        "punct_z3": 39598,
+        "ws_z3": 58624,
+        "num_z3": 517836,
+        "total_z3": 836378,
+        "pct_vs_raw_z3": 8.1
+      }
+    },
+    {
+      "file": "nginx_access.log",
+      "raw_bytes": 11821157,
+      "lines": 80000,
+      "raw_z3": 1464357,
+      "num_tokens": 1867010,
+      "denum_probe": {
+        "skel_z3": 409792,
+        "lens_z3": 280610,
+        "buckets_delta_z3": 1155159,
+        "buckets_raw_z3": 960727,
+        "total_z3": 1845561,
+        "ratio_vs_raw": 6.41,
+        "pct_vs_raw_z3": -26.0
+      },
+      "four_lane_lexer_probe": {
+        "class_z3": 311046,
+        "alpha_z3": 362272,
+        "punct_z3": 307481,
+        "ws_z3": 89068,
+        "num_z3": 1435769,
+        "total_z3": 2505636,
+        "pct_vs_raw_z3": -71.1
+      }
+    }
+  ],
+  "json": [
+    {
+      "file": "vscode_telemetry_core.json",
+      "raw_bytes": 1086339,
+      "raw_z3": 110762,
+      "whitespace_raw_pct": 4.7,
+      "unique_leaf_paths": 23929,
+      "skel_z3": 34619,
+      "sep_leaves_z3": 864960,
+      "coalesced_leaves_z3": 79178,
+      "shred_sep_total_z3": 899579,
+      "shred_coal_total_z3": 113797,
+      "pct_sep_vs_raw_z3": -712.2,
+      "pct_coal_vs_raw_z3": -2.7,
+      "top_leaf_paths": [
+        {
+          "path": "events.editTelemetry.editSources.details.comment",
+          "count": 1,
+          "uniq": 1,
+          "z3_bytes": 475
+        },
+        {
+          "path": "events.editTelemetry.editSources.stats.comment",
+          "count": 1,
+          "uniq": 1,
+          "z3_bytes": 426
+        },
+        {
+          "path": "events.agents/firstTimeWindowOpen.workspacehandoffstate.comment",
+          "count": 1,
+          "uniq": 1,
+          "z3_bytes": 255
+        },
+        {
+          "path": "events.chat.toolApproval.confirmkind.comment",
+          "count": 1,
+          "uniq": 1,
+          "z3_bytes": 244
+        },
+        {
+          "path": "events.agentHost.legacyCopilotCliMigrationProbe.outcome.comment",
+          "count": 1,
+          "uniq": 1,
+          "z3_bytes": 243
+        },
+        {
+          "path": "events.agentHost.legacyCopilotCliMigration.diagnosticcategory.comment",
+          "count": 1,
+          "uniq": 1,
+          "z3_bytes": 231
+        },
+        {
+          "path": "events.copilotSdk/tool_call_executed.result_token_count.comment",
+          "count": 1,
+          "uniq": 1,
+          "z3_bytes": 231
+        },
+        {
+          "path": "events.localModel.server.event.comment",
+          "count": 1,
+          "uniq": 1,
+          "z3_bytes": 226
+        }
+      ]
+    },
+    {
+      "file": "iso_639-3.json",
+      "raw_bytes": 874782,
+      "raw_z3": 97007,
+      "whitespace_raw_pct": 40.0,
+      "unique_leaf_paths": 8,
+      "skel_z3": 5686,
+      "sep_leaves_z3": 66546,
+      "coalesced_leaves_z3": 70506,
+      "shred_sep_total_z3": 72232,
+      "shred_coal_total_z3": 76192,
+      "pct_sep_vs_raw_z3": 25.5,
+      "pct_coal_vs_raw_z3": 21.5,
+      "top_leaf_paths": [
+        {
+          "path": "639-3[].name",
+          "count": 7910,
+          "uniq": 7910,
+          "z3_bytes": 42673
+        },
+        {
+          "path": "639-3[].alpha_3",
+          "count": 7910,
+          "uniq": 7910,
+          "z3_bytes": 10882
+        },
+        {
+          "path": "639-3[].inverted_name",
+          "count": 1415,
+          "uniq": 1415,
+          "z3_bytes": 10725
+        },
+        {
+          "path": "639-3[].type",
+          "count": 7910,
+          "uniq": 6,
+          "z3_bytes": 1441
+        },
+        {
+          "path": "639-3[].alpha_2",
+          "count": 184,
+          "uniq": 184,
+          "z3_bytes": 434
+        },
+        {
+          "path": "639-3[].scope",
+          "count": 7910,
+          "uniq": 3,
+          "z3_bytes": 276
+        },
+        {
+          "path": "639-3[].bibliographic",
+          "count": 20,
+          "uniq": 20,
+          "z3_bytes": 94
+        },
+        {
+          "path": "639-3[].common_name",
+          "count": 1,
+          "uniq": 1,
+          "z3_bytes": 21
+        }
+      ]
+    },
+    {
+      "file": "otel_events.jsonl",
+      "raw_bytes": 4883928,
+      "raw_z3": 827071,
+      "whitespace_raw_pct": 0.6,
+      "unique_leaf_paths": 17,
+      "skel_z3": 382,
+      "sep_leaves_z3": 609491,
+      "coalesced_leaves_z3": 623188,
+      "shred_sep_total_z3": 609873,
+      "shred_coal_total_z3": 623570,
+      "pct_sep_vs_raw_z3": 26.3,
+      "pct_coal_vs_raw_z3": 24.6,
+      "top_leaf_paths": [
+        {
+          "path": "ts_ns",
+          "count": 30000,
+          "uniq": 30000,
+          "z3_bytes": 183317
+        },
+        {
+          "path": "trace_id",
+          "count": 10000,
+          "uniq": 10000,
+          "z3_bytes": 180869
+        },
+        {
+          "path": "span_id",
+          "count": 10000,
+          "uniq": 10000,
+          "z3_bytes": 94584
+        },
+        {
+          "path": "value",
+          "count": 10000,
+          "uniq": 9478,
+          "z3_bytes": 29649
+        },
+        {
+          "path": "duration_us",
+          "count": 10000,
+          "uniq": 8996,
+          "z3_bytes": 25785
+        },
+        {
+          "path": "service",
+          "count": 20000,
+          "uniq": 5,
+          "z3_bytes": 22210
+        },
+        {
+          "path": "actor",
+          "count": 10000,
+          "uniq": 80,
+          "z3_bytes": 15591
+        },
+        {
+          "path": "host",
+          "count": 10000,
+          "uniq": 20,
+          "z3_bytes": 12796
+        }
+      ]
+    },
+    {
+      "file": "agent_transcripts.jsonl",
+      "raw_bytes": 2049230,
+      "raw_z3": 61601,
+      "whitespace_raw_pct": 15.6,
+      "unique_leaf_paths": 13,
+      "skel_z3": 179,
+      "sep_leaves_z3": 30999,
+      "coalesced_leaves_z3": 31989,
+      "shred_sep_total_z3": 31178,
+      "shred_coal_total_z3": 32168,
+      "pct_sep_vs_raw_z3": 49.4,
+      "pct_coal_vs_raw_z3": 47.8,
+      "top_leaf_paths": [
+        {
+          "path": "content",
+          "count": 1560,
+          "uniq": 1560,
+          "z3_bytes": 13880
+        },
+        {
+          "path": "created_at",
+          "count": 3000,
+          "uniq": 3000,
+          "z3_bytes": 9446
+        },
+        {
+          "path": "output_tokens",
+          "count": 1440,
+          "uniq": 685,
+          "z3_bytes": 2476
+        },
+        {
+          "path": "tool_calls[].name",
+          "count": 1440,
+          "uniq": 3,
+          "z3_bytes": 1420
+        },
+        {
+          "path": "model",
+          "count": 1440,
+          "uniq": 2,
+          "z3_bytes": 1109
+        },
+        {
+          "path": "session_id",
+          "count": 3000,
+          "uniq": 120,
+          "z3_bytes": 924
+        },
+        {
+          "path": "thinking",
+          "count": 1440,
+          "uniq": 144,
+          "z3_bytes": 900
+        },
+        {
+          "path": "status",
+          "count": 1440,
+          "uniq": 2,
+          "z3_bytes": 404
+        }
+      ]
+    }
+  ],
+  "swarms": [
+    {
+      "dir": "project_tree",
+      "n_files": 2500,
+      "raw_bytes": 672383,
+      "orderings": {
+        "path_order": {
+          "solid_z3": 74964,
+          "solid_ratio": 8.97,
+          "blk2m_z3": 74964,
+          "blk2m_ratio": 8.97,
+          "blk512k_z3": 75092,
+          "blk512k_ratio": 8.95
+        },
+        "ext_size_order": {
+          "solid_z3": 75306,
+          "solid_ratio": 8.93,
+          "blk2m_z3": 75306,
+          "blk2m_ratio": 8.93,
+          "blk512k_z3": 75151,
+          "blk512k_ratio": 8.95
+        },
+        "simhash_global": {
+          "solid_z3": 77155,
+          "solid_ratio": 8.71,
+          "blk2m_z3": 77155,
+          "blk2m_ratio": 8.71,
+          "blk512k_z3": 77360,
+          "blk512k_ratio": 8.69
+        },
+        "simhash_within_ext": {
+          "solid_z3": 76245,
+          "solid_ratio": 8.82,
+          "blk2m_z3": 76245,
+          "blk2m_ratio": 8.82,
+          "blk512k_z3": 76040,
+          "blk512k_ratio": 8.84
+        },
+        "simhash_greedy_nn": {
+          "solid_z3": 76096,
+          "solid_ratio": 8.84,
+          "blk2m_z3": 76096,
+          "blk2m_ratio": 8.84,
+          "blk512k_z3": 75971,
+          "blk512k_ratio": 8.85
+        }
+      }
+    },
+    {
+      "dir": "tree_vscode_ext",
+      "n_files": 441,
+      "raw_bytes": 8482226,
+      "orderings": {
+        "path_order": {
+          "solid_z3": 1062510,
+          "solid_ratio": 7.98,
+          "blk2m_z3": 1084405,
+          "blk2m_ratio": 7.82,
+          "blk512k_z3": 1135664,
+          "blk512k_ratio": 7.47
+        },
+        "ext_size_order": {
+          "solid_z3": 1038363,
+          "solid_ratio": 8.17,
+          "blk2m_z3": 1055506,
+          "blk2m_ratio": 8.04,
+          "blk512k_z3": 1162203,
+          "blk512k_ratio": 7.3
+        },
+        "simhash_global": {
+          "solid_z3": 1067231,
+          "solid_ratio": 7.95,
+          "blk2m_z3": 1080219,
+          "blk2m_ratio": 7.85,
+          "blk512k_z3": 1168449,
+          "blk512k_ratio": 7.26
+        },
+        "simhash_within_ext": {
+          "solid_z3": 1062304,
+          "solid_ratio": 7.98,
+          "blk2m_z3": 1077943,
+          "blk2m_ratio": 7.87,
+          "blk512k_z3": 1158102,
+          "blk512k_ratio": 7.32
+        },
+        "simhash_greedy_nn": {
+          "solid_z3": 1050289,
+          "solid_ratio": 8.08,
+          "blk2m_z3": 1080289,
+          "blk2m_ratio": 7.85,
+          "blk512k_z3": 1137301,
+          "blk512k_ratio": 7.46
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,39 @@
+{
+  "root": "/home/leowong/Project/text-files-saver/gemini/bench/datasets",
+  "datasets": [
+    {"id": "saas_analytics_csv", "rel_path": "synth/saas_analytics.csv", "niche": "tabular_num", "kind": "file", "split": "dev"},
+    {"id": "market_ohlcv_csv", "rel_path": "synth/market_ohlcv.csv", "niche": "tabular_num", "kind": "file", "split": "dev"},
+    {"id": "torture_edge_csv", "rel_path": "synth/torture_edge_cases.csv", "niche": "tabular_num", "kind": "file", "split": "dev"},
+    {"id": "matplotlib_stocks_csv", "rel_path": "real/csv/matplotlib_stocks.csv", "niche": "tabular_num", "kind": "file", "split": "held_out"},
+
+    {"id": "ieee_oui_csv", "rel_path": "real/csv/ieee_oui.csv", "niche": "tabular_composite", "kind": "file", "split": "dev"},
+    {"id": "ieee_iab_csv", "rel_path": "real/csv/ieee_iab.csv", "niche": "tabular_composite", "kind": "file", "split": "dev"},
+    {"id": "ieee_mam_csv", "rel_path": "real/csv/ieee_mam.csv", "niche": "tabular_composite", "kind": "file", "split": "held_out"},
+    {"id": "ieee_oui36_csv", "rel_path": "real/csv/ieee_oui36.csv", "niche": "tabular_composite", "kind": "file", "split": "held_out"},
+
+    {"id": "nginx_access_log", "rel_path": "synth/nginx_access.log", "niche": "logs", "kind": "file", "split": "dev"},
+    {"id": "app_structured_log", "rel_path": "synth/app_structured.log", "niche": "logs", "kind": "file", "split": "dev"},
+    {"id": "dpkg_log", "rel_path": "real/logs/dpkg.log", "niche": "logs", "kind": "file", "split": "dev"},
+    {"id": "xorg_log", "rel_path": "real/logs/Xorg.0.log", "niche": "logs", "kind": "file", "split": "dev"},
+    {"id": "dpkg_log_1", "rel_path": "real/logs/dpkg.log.1", "niche": "logs", "kind": "file", "split": "held_out"},
+    {"id": "apt_history_log", "rel_path": "real/logs/apt_history.log", "niche": "logs", "kind": "file", "split": "held_out"},
+
+    {"id": "otel_events_jsonl", "rel_path": "synth/otel_events.jsonl", "niche": "jsonl_events", "kind": "file", "split": "dev"},
+    {"id": "agent_transcripts_jsonl", "rel_path": "synth/agent_transcripts.jsonl", "niche": "jsonl_events", "kind": "file", "split": "dev"},
+
+    {"id": "vscode_telemetry_json", "rel_path": "real/json/vscode_telemetry_core.json", "niche": "json_pretty", "kind": "file", "split": "dev"},
+    {"id": "iso_639_3_json", "rel_path": "real/json/iso_639-3.json", "niche": "json_pretty", "kind": "file", "split": "dev"},
+    {"id": "nvidia_gpus_json", "rel_path": "real/json/nvidia_supported_gpus.json", "niche": "json_pretty", "kind": "file", "split": "held_out"},
+    {"id": "iso_3166_2_json", "rel_path": "real/json/iso_3166-2.json", "niche": "json_pretty", "kind": "file", "split": "held_out"},
+
+    {"id": "wordlist_txt", "rel_path": "real/text/american_english_wordlist.txt", "niche": "prefix_text", "kind": "file", "split": "dev"},
+    {"id": "mime_types_txt", "rel_path": "real/text/mime.types.txt", "niche": "prefix_text", "kind": "file", "split": "held_out"},
+
+    {"id": "prose_docs_txt", "rel_path": "synth/prose_docs.txt", "niche": "guardrail_stress", "kind": "file", "split": "dev"},
+    {"id": "random_blob_bin", "rel_path": "synth/random_blob.bin", "niche": "guardrail_stress", "kind": "file", "split": "dev"},
+
+    {"id": "project_tree", "rel_path": "synth/project_tree", "niche": "small_file_swarm", "kind": "dir", "split": "dev"},
+    {"id": "tree_vscode_ext", "rel_path": "real/tree_vscode_ext", "niche": "small_file_swarm", "kind": "dir", "split": "dev"},
+    {"id": "tree_cargo_manifests", "rel_path": "real/tree_cargo_manifests", "niche": "small_file_swarm", "kind": "dir", "split": "held_out"}
+  ]
+}

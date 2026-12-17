@@ -1,6 +1,8 @@
 /target/
 /crates/tfs-py/target/
 /python/*.so
+/research/**/*.so
+/research/**/target/
 /bench/datasets/
 /bench/results/*.tfs
 /bench/results/tmp/
