@@ -1,86 +1,86 @@
-# Session Handoff 0006 — Promotion Batch v2 Shipped (`tfs-g0.2`) → Next: Adversarial Audit & Post-v0.2 Research
+# Session Handoff 0007 — `tfs` v0.2 Hardened & Field-Validated → Next: v0.3 Research Roadmap (2016–2026 Addendum + `exp_008` Stream-Typed Backend)
 
-- **Handoff Label:** `0006` (Series: `HANDOFF_0001.md` → `HANDOFF_0002.md` → `HANDOFF_0003.md` → `HANDOFF_0004.md` → `HANDOFF_0005.md` → `HANDOFF_0006.md` → next session writes `HANDOFF_0007.md` and syncs `docs/HANDOFF.md`)
-- **Timestamp:** `2026-12-17T14:58Z`
+- **Handoff Label:** `0007` (Series: `HANDOFF_0001.md` → … → `HANDOFF_0006.md` → `HANDOFF_0007.md` → next session writes `HANDOFF_0008.md` and syncs `docs/HANDOFF.md`)
+- **Timestamp:** `2026-12-17T23:10Z`
 - **Workspace:** `/home/leowong/Project/text-files-saver/gemini/` (strict boundary: **do NOT touch sibling `../claude/`**)
 - **Git State (`main`):**
-  - `ad6c9bc`: `feat: promote Batch v2 transforms, S3c guardrail, TFSC catalog, and --integrity block` (production promotion + tests + benchmark verification).
-  - `eca661f`: `research: add exp_007 (pre-promotion combination & runtime audit), memory updates, and handoff 0005`.
-  - Follow-up memory/handoff sync commit immediately after `ad6c9bc` records final hot-memory updates (`EVENTS.jsonl`, `FINDINGS.md`, `PARETO_BOARD.md`, `DISCUSSIONS.md`, `backlog.md`, `HANDOFF_0006.md`).
+  - `d640104`: `fix(audit): resolve v0.2 Medium/Low findings M1-M5, L1-L2 and add v0.2 audit regression suite`
+  - `9344eab`: `fix(audit): resolve v0.2 High findings H1-H5 (verify/unpack block-integrity checks, >64KiB jsonl sniffing, README)`
+  - `b7903a1`: `fix(audit): resolve v0.2 Critical findings C1-C5 (Float-Corra chain, iterative DFS, TFSC/JSHD/col_enc memory bounds)`
+  - Followed by this handoff & v0.3 research-roadmap sync commit.
 - **Installed Binaries & Extensions:**
-  - `~/.local/bin/tfs-g0.1` — preserved v0.1 release binary (legacy CBOR footer baseline) for side-by-side & backward-compatibility testing.
-  - `~/.local/bin/tfs-g0.2` — **new Promotion Batch v2 release binary** (`gemini/target/release/tfs`).
-  - `gemini/python/tfs.abi3.so` — rebuilt PyO3 Python extension (`PYTHONPATH=gemini/python`) with `transform="json"` and `integrity="file"|"block"`.
+  - `~/.local/bin/tfs-g0.1` — untouched v0.1 (`tfs 0.1.0`) legacy CBOR baseline.
+  - `~/.local/bin/tfs-g0.2` — hardened v0.2 (`tfs 0.2.0`, `gemini/target/release/tfs`, post-audit `d640104`).
+  - `gemini/python/tfs.abi3.so` — rebuilt PyO3 Python extension (`tfs.__version__ == "0.2.0"`, `PYTHONPATH=gemini/python`).
 - **Verification Status:**
-  - **Rust Workspace:** `86 / 86` tests passing, `0` warnings (`cargo test --offline`).
-  - **Python Extension:** `13 / 13` unittest cases passing (`PYTHONPATH=gemini/python python3 -m unittest discover -s gemini/python/tests -v`).
-  - **Full 4-Codec Production Benchmark (`store`, `lz4`, `zstd-3`, `xz-6`, `-j 1`, `--verify` + full SHA-256 unpack check):** `120 / 120` runs (`18` Dev + `9` Held-Out + `3` small-file swarms w/ `--integrity block`) `100%` byte-exact (`overall_ok=True`), matching or beating every single `exp_001`–`exp_007` Pareto record with zero regressions.
+  - **Rust Workspace (`cargo test --offline`):** `102 / 102` tests passing, **0 compiler warnings**.
+  - **Python Extension (`unittest` + `analytics_demo.py`):** `14 / 14` tests passing, **0 compiler warnings**.
+  - **Real-World Production Validation (User Migration Run):** `3,243 / 3,243` production archives upgraded from `v0.1` to `v0.2` with **0 failures**, `30.71 GB → 24.27 GB` (**6.4 GB / −21% saved**; `sim/fig/scaleup/testbed` `27.13 → 20.96 GB`, `−22.8%`), `43 / 43` independent `summary.json` SHA-256 cross-checks matching, and single-column 10 h query latency dropping **`0.34 s → 0.06 s` (5.7× faster)**.
 
 ---
 
 ## 1. Cold-Start Reading Order
 
-Read these compact hot-memory files first:
-1. `research/memory/PARETO_BOARD.md` — Verified production `tfs-g0.2` 4-codec Dev & Held-Out frontier.
-2. `research/memory/FINDINGS.md` — Confirmed wins (`exp_001`–`exp_007` + `promotion_batch_v2`), empirical dead ends (`1..11`), and surprises (`1..11`).
-3. `research/memory/DISCUSSIONS.md` — Full Director–User decision log.
-4. `research/hypotheses/backlog.md` — Shipped vs. remaining active research hypotheses (`H8`, `H13`, `H3`, `H4`, `H7`).
+1. `docs/HANDOFF.md` (`HANDOFF_0007.md`, this file)
+2. `research/memory/PARETO_BOARD.md` — Verified `tfs-g0.2` 4-codec Dev & Held-Out frontier.
+3. `research/memory/FINDINGS.md` — Confirmed wins (`exp_001`–`exp_007` + `promotion_batch_v2`), empirical dead ends (`1..11`), and calibrated surprises (`1..11`).
+4. `research/hypotheses/backlog.md` — Complete `D1`–`D9` map and active **v0.3 roadmap (`H14`–`H17` / `exp_008`–`exp_011`)**.
+5. `research/memory/DISCUSSIONS.md` — Full Director–User strategic decision log.
 
 ---
 
-## 2. What Shipped in Promotion Batch v2 (`ad6c9bc`)
+## 2. Summary of Completed Work Since `HANDOFF_0006`
 
-### Phase 1 — Column Encoders & Query Pruning (`col_enc.rs`, `tabular.rs`, `query/engine.rs`)
-- Added `zmij = "1"` (`1.0.23`, offline-cached) to workspace `Cargo.toml` and `crates/tfs-core/Cargo.toml`.
-- Preserved wire tags `0..=7` and added v2 tags: `RawDelim = 8`, `HexBinary = 9`, `HorizDiff = 10`, `Float64 = 11`.
-- Implemented strict precedence: `Const → Int/FixedDec (+Cross-Scale Corra HorizDiff) → Float64 (+Float-Corra) → RLE → Exact-Cost Dict → Tier 1 HexBinaryDelta → Tier 2 FrontCode (lcp>=25% && avg>1.25) → Tier 3 EvenHexBinary → Gated RawDelim → RawSplit`.
-- **Exact-Cost `Dict` Gate (caught on full `logs` benchmark):** Allows up to `65,535` dictionary entries (`<= 40%` sample cardinality) while requiring `dict_bytes + 2*N <= 92% * raw_bytes` for 2-byte IDs (`>256` entries) — eliminating short-string bloat while preserving high-cardinality log IP/URL/package wins (`Held-Out logs` jumped to `11.21x` z3 / `13.93x` xz-6).
-- **`Float-Corra` Promotion Optimization:** Mean biased exponent scale pre-filter (`|diff| <= 12.0`) + `256`-row pair scoring cap + non-finite float rejection (`!fval.is_finite()`) before `zmij::Buffer::format_finite`.
-- **Column-Pruned `tfs query` on Corra:** `query_tabular` in `crates/tfs-core/src/query/engine.rs` transitively resolves `column_ref_dependency` parent streams via `decode_column_subset_bounded`, preserving full column I/O pruning (`blocks_read < blocks_total`) even when selecting only `HorizDiff` / `Float-Corra` child columns.
+### A. Cold Adversarial Security, Correctness & UX Audit of `tfs` v0.2 (`docs/AUDIT_ISSUES_v0.2.md`)
+All **17 findings (`5 Critical`, `5 High`, `5 Medium`, `2 Low/UX`)** were reproduced with red-first tests and fixed in strict severity order:
+- **Critical (`C1`–`C5`, `b7903a1`):**
+  - `C1`: Fixed transitive `Float-Corra` (`C -> B -> A`) encoder plan pruning via fixed-point loop in `col_enc.rs`.
+  - `C2`: Replaced recursive `resolve` / `resolve_sub` with explicit heap-allocated iterative DFS in `col_enc.rs`, AND fixed an `O(C^2)` linear stream scan in `query/engine.rs` uncovered by the 100k-column `HorizDiff` test.
+  - `C3`: Bounded `TFSC` front-code decoded path bytes (`checked_add`, `try_alloc_vec`, eliminated `prev_p = cur.clone()`).
+  - `C4`: Compact O(1)/O(runs) `COL_CONST`/`COL_RLE` representations + shared `(rem_rows, rem_bytes)` budget across all `JSHD` columns in `json_tree.rs`.
+  - `C5`: Upfront row/materialized-byte bounds in `col_enc.rs` before `Float64`/`Const`/`Rle`/`Dict` allocation, shared column budgets in `jsonl.rs`/`log_template.rs`, and tightened chunk `max_out` in `reader.rs`/`query/engine.rs`.
+- **High (`H1`–`H5`, `9344eab`):**
+  - `H1`/`H2`: Closed both `tfs verify` bypasses (`Strict dedup_of -> Semantic` target now hashes chunks; omitted-SHA-256 slice bounds enforced regardless of `roundtrip_mode`).
+  - `H3`: Aligned `unpack` block-integrity slice checks strictly with `verify` in `ops/mod.rs`.
+  - `H4`: Fixed `sniff_content` in `sniff/mod.rs` so `.jsonl`/`.ndjson` files with >64 KiB line 1 stay `DetectedKind::Jsonl`.
+  - `H5`: Removed broken `tfs help inspect` from `README.md`, documented all v0.2 features, and added automated live README help-topic tests.
+- **Medium & Low/UX (`M1`–`M5`, `L1`–`L2`, `d640104`):**
+  - `M1`: Bumped workspace, CLI, archive creator, and Python versions to `0.2.0` (`tfs.__version__`).
+  - `M2`/`M3`: Tightened wire validation across `tfsc.rs`, `reader.rs`, `json_tree.rs`, and `col_enc.rs` (checked signed offset deltas, reserved flag bits, UUID `fixed_hex_chars == 32`, `footer_raw_len` check on `TFSC`, trailing bytes/opcodes).
+  - `M4`: Sequentialized Step 4a medium-JSON solid compression with immediate buffer drops under `--mem-budget` / `-j 1`, emitted `raw_blk` directly on fallback (zero Step 4c re-compression), and bypassed solid coalescing for lone `grp.len() == 1` leftovers.
+  - `M5`: Accepted single `str` globs in `tfs.unpack`/`arc.wc`/`arc.grep` and rejected `bool` on all Python integer kwargs.
+  - `L1`/`L2`: Added `"close"` to `tfs help --json`, clarified `json`/`json_tree` in `tfs help transforms`, downgraded `integrity_mode` to `File` when `block_sha256` is empty, and deprecated `EntrySummary::from_entry`.
 
-### Phase 2 — Unified JSON Tree Shredder `JSHD` (`json_tree.rs`, `sniff/mod.rs`, `transform/mod.rs`)
-- Ported hardened `v3_full` `JSHD` into `crates/tfs-core/src/transform/json_tree.rs` (`try_alloc_vec`, `max_out_bytes` enforcement, malformed/truncation fuzz tests).
-- Exposed as `TransformKind::JsonTree` (`"json_tree"`), CLI `--transform json` (alias `json_tree`), Python `transform="json"` / `"json_tree"`.
-- Upgraded `crates/tfs-core/src/sniff/mod.rs` to detect >64 KiB minified and pretty single-document JSON without `.json` extension via `serde_json::Error::is_eof()`.
-
-### Phase 3 — Dual-Path `S3c` Guardrail & Solid-Block `JSHD` Coalescing (`writer.rs`)
-- Implemented Dual-Path `S3c` (`MIN_CHUNK_FOR_SAMPLING = 256 KiB`, `[0.92, 1.03]` band, active backend codec):
-  - Path A (`DetectedKind::Json`): fast `JSHD` once + `PostTransformSample` (`K = 8` proportional byte slices).
-  - Path B (`Tabular | Jsonl | Log | Text`): `K = 8` stratified line runs (preserving `#` preamble + CSV header on chunk 0, `2% [32–96 KB]` Tabular/Text, `4% [64–160 KB]` Log/Jsonl) + $f$-amortized `meta_cbor`.
-- **Solid-Block `JSHD` Coalescing (caught on `tree_vscode_ext` benchmark):** In multi-file bundles (Step 4a), medium (`64 KiB .. 1 MiB`) `.json` groups coalesce their `jshd` streams into shared `<= 2 MiB` solid blocks and compare `solid(JSHD)` vs `solid(Raw)` apples-to-apples, pushing `tree_vscode_ext` from `7.77x` to **`8.51x`** z3 (full SHA-256!) / **`8.62x`** (`--integrity block`) and `10.59x` / `10.76x` xz-6!
-
-### Phase 4 — `TFSC` v1 Columnar EOF Catalog & Opt-In `--integrity block` (`format.rs`, `tfsc.rs`, `writer.rs`, `reader.rs`, `ops/mod.rs`, `tfs-cli`, `tfs-py`)
-- Writes self-framed `TFSC` v1 split footer (`zstd -3` structured columnar metadata + raw SHA-256/CRC32 digest tail) inside `ArchiveTrailer` (`footer_codec_tag = FOOTER_CODEC_STORE`, magic `b"TFSC"`).
-- **100% Backward Compatible:** `Archive::open` sniffs `b"TFSC"` vs legacy CBOR so all v0.1 (`tfs-g0.1`) archives open and verify transparently.
-- **Opt-In `--integrity <file|block>` (CLI) / `integrity="file"|"block"` (Python):**
-  - Default `file` (Layer A): full 256-bit SHA-256 per unique file.
-  - Opt-in `block` (Layer B): multi-file solid blocks (`slices.len() > 1`) store a 256-bit uncompressed-payload SHA-256 (`block_sha256`), verified automatically inside `Archive::read_block_with_limits` on every read/verify/unpack; single-file and multi-block files always retain per-file SHA-256.
-  - Exposed in `ArchiveInfo.integrity_mode` (`tfs info` / `arc.info()`) and `EntrySummary.sha256: Option<String>` (`None`/`null` for block-authenticated solid entries, 64-hex string otherwise).
+### B. Container Versioning Note (for Future v0.3 Format Bumps)
+- `v0.1` and `v0.2` both write `FORMAT_VERSION = 1` + `footer_codec_tag = 0` (`v0.2` distinguishes `TFSC` vs CBOR by magic bytes). `v0.2` reads `v0.1` cleanly (Drive/Windows backups stay readable), while `v0.1` fails on `v0.2` with a CBOR decode error instead of an explicit version mismatch.
+- Decision: Leave `v0.2` wire format untouched (all 3,243 upgraded archives remain standard). When introducing new v0.3 stream/backend wire features, bump `FORMAT_VERSION = 2` (or allocate a dedicated `FOOTER_CODEC_TFSC = 4` / feature flags) while keeping read support for v1 CBOR + v1 TFSC so older binaries fail with a clean version error without breaking existing archives.
 
 ---
 
-## 3. Verified Production Benchmark Summary (`tfs-g0.2`, `-j 1`, `100%` SHA-256 Verified)
+## 3. Approved v0.3 Research Directions & Next Steps
 
-| Split | Niche | `store` | `lz4` | `zstd-3` | `xz-6` | Highlight vs v1 (`zstd-3`) |
-|---|---|---|---|---|---|---|
-| Dev | `tabular_num` | `5.32x` | `6.48x` | **`7.72x`** | `8.23x` | `5.77x → 7.72x` (`+33.8%`) |
-| Dev | `tabular_composite` | `1.13x` | `2.16x` | **`3.64x`** | `4.48x` | `3.35x → 3.64x` (`+8.7%`) |
-| Dev | `logs` | `6.13x` | `9.84x` | **`14.45x`** | `17.42x` | Ratio held + `5×–6×` faster `xz-6` |
-| Dev | `jsonl_events` | `3.73x` | `12.72x` | **`14.95x`** | `15.60x` | `13.78x → 14.95x` (`lz4 +51.4%`) |
-| Dev | `json_pretty` | `3.15x` | `8.05x` | **`12.65x`** | `15.26x` | `9.42x → 12.65x` (`+34.3%`) |
-| Dev | `prefix_text` | `2.20x` | `3.51x` | **`5.80x`** | `6.51x` | `5.79x → 5.80x` |
-| Dev | `guardrail_stress` | `1.00x` | `1.81x` | **`2.32x`** | `2.61x` | `0.00%` regression |
-| Dev | `small_file_swarm` | `1.31x` | `4.88x` | **`7.95x`** | `9.87x` | `tree_vscode_ext 8.51x` file / `8.62x` blk; `project_tree 4.32x` file / `8.32x` blk |
-| Held-Out | `tabular_num` (`matplotlib_stocks`) | `3.88x` | `5.86x` | **`6.24x`** | `6.46x` | `2.68x → 6.24x` (`+132.8%`) |
-| Held-Out | `tabular_composite` | `1.12x` | `1.64x` | **`2.74x`** | `3.20x` | `2.62x → 2.74x` |
-| Held-Out | `logs` | `2.33x` | `7.96x` | **`11.21x`** | `13.93x` | `11.06x → 11.21x` |
-| Held-Out | `json_pretty` | `6.70x` | `10.98x` | **`15.91x`** | `19.83x` | `10.75x → 15.91x` (`nvidia_gpus 34.41x`) |
-| Held-Out | `prefix_text` | `1.00x` | `2.33x` | **`3.47x`** | `4.13x` | `3.43x → 3.47x` |
-| Held-Out | `small_file_swarm` (`tree_cargo_manifests`) | `2.24x` | `8.22x` | **`12.13x`** | `13.75x` | `11.65x → 12.13x` file / **`12.79x`** blk (`14.59x` xz-6 blk) |
+Agreed strategic direction with the User (`2026-12-17T23:10Z`): **Pivot v0.3 from "preprocessors-only ahead of one monolithic codec" to "Format-Aware Shredding + Stream-Typed Specialized Backend Dispatch" (`D9`), anchored by a focused 2016–2026 codec/backend literature addendum and the highest-leverage remaining transform gaps.**
 
----
+### Immediate Next Steps (Start Here Next Session!)
 
-## 4. Immediate Next Steps
+1. **Step 1 (Fast, Focused Literature Addendum — 2016–2026 Specialized Backends & Classic Codecs):**
+   - Write `research/sota_study/sources/07_specialized_backends_2016_2026.md` (using Hydrogen/`flash` workers + source ledger per `research/protocol/researcher_guide.md`), specifically closing Phase 1's 2016–2023 backend/codec blind spot:
+     - **`pcodec` (`pco`)** numeric quantile-binning + tANS (`2023–2025`, +29%–94% vs `zstd` on numbers at 1–5 GB/s decode);
+     - **`htscodecs` Order-1 rANS** + bit/stripe packing (Bonfield, `2016–2022`, Sanger/CRAM, 200–600 MB/s on shredded categorical/ID streams);
+     - **Fast CPU BWT (`libsais` `2021`, 70–130 MB/s) + `MTF/RLE` + `rANS` / `libbsc` (`BWT+QLFC`) / `Kanzi`** (`2016–2025`) for prose, source code, Markdown, JSON comments, and messy logs (+25%–50% vs `zstd -3`);
+     - **`Brotli` (RFC 7932, `2016`)** static 120 KB text dictionary + 2nd-order context modeling & **WRT** word-replacing transforms;
+     - **`Sprintz` (`2018`, FIRE adaptive forecasting)**, **`White-Box Compression` (`CIDR 2020`)**, **`TurboPFor` (`2016–2023`)**, **`PIDS` (`VLDB 2020`)**, and **`LogReducer` (`FAST 2021`) / `LogGrep` (`EuroSys 2023`)**.
+   - Update `research/sota_study/SOTA_REPORT.md` / `FINDINGS.md` with exact numbers & dead ends from the 2016–2023 sweep.
 
-1. **Independent Adversarial Audit of v0.2 (`/leo-adversarial-audit-tdd`):** User is sending `tfs` v0.2 (`ad6c9bc` / `~/.local/bin/tfs-g0.2`) to Claude Opus for a cold 3-part security, correctness, and UX audit + red-first remediation (focusing on `col_enc` tags 8–11, `json_tree` recursion/amplification/UTF-8, `S3c` & solid-`JSHD` `--mem-budget`, `tfsc` / `--integrity block` soundness, `tfs-g0.1` backward compatibility, and `README.md`/version `0.1.0 → 0.2.0` docs parity).
-2. **Next Research Wave on Top of Hardened v0.2 (`H8`, `H13`, `H3`, `H4`):** Once the adversarial audit lands, launch the autonomous research-agent loop (`H8`, `D8`) or targeted experiments on the remaining residuals (`H13` short variable-scale decimals, `H3` messy logs like `Xorg.0.log`, `H4` prose/agent peeling).
+2. **Step 2 (`exp_008`, Priority 1 — Pre-Register & Execute): Stream-Typed Specialized Backend (`D9` / `H14`)**
+   - Prototype and benchmark a **per-column / per-block specialized backend** (fitting cleanly into `tfs`'s existing per-block `BlockDesc::codec_id` architecture — NOT rebuilding a monolithic LZ77 compressor):
+     1. **Numeric binning + tANS (`pco`-style)** on `IntDelta`, `FixedDecDelta`, `HorizDiff`, `Float64` numeric columns (attacks the 21 GB numeric simulation CSV ceiling);
+     2. **Order-1 rANS (`htscodecs`-style, ~300 LOC Rust)** on Markov structural/categorical streams (`Dict` IDs, `tpl_ids`, `schema_ids`, `JSHD` `op_stream`, `FrontCode` LCPs, high float planes);
+     3. **Fast `BWT` (`libsais`/SA-IS) + `MTF/RLE` + `rANS`** (S3c-gated) on prose, source code, JSON comments (`vscode` 68.5% residual), `ieee_oui` addresses, and messy logs (`Xorg.0.log`).
+   - **Success Gate:** Beat `tfs-g0.2 (zstd-3)` by **≥15%** on `tabular_num` + `prose_docs` + `json_pretty` comments at **≥50 MB/s single-core pack** and **≥150 MB/s decode** with 100% SHA-256 round-trip across Dev + blind Held-Out.
+
+### Subsequent v0.3 Roadmap Queue (Priorities 2–5, Recorded in `research/hypotheses/backlog.md`)
+- **Priority 2 — `exp_009` (`H15`, `D3`):** **Forest-`JSHD` for Heterogeneous Nested JSONL & AI Agent Transcripts** — generalize v0.2's `JSHD` to multi-document JSONL chunks + recursive embedded-JSON peeling (`claude_session.jsonl`, `agy_transcript_full.jsonl`).
+- **Priority 3 — `exp_010` (`H13` + `H16`, `D4+D2`):** **Tabular v3** — Nullable Variable-Scale Decimal column encoder + Categorical/Soft-FD Corra (`col_A -> col_B` + exception lane) + 2nd-order / `Sprintz FIRE` / `LeCo`-lite linear numeric predictor.
+- **Priority 4 — `exp_011` (`H3` + `H17`, `D2`):** **PIDS Composite String Splitting & Left-Context Messy-Log Transform** — unsupervised delimiter-skeleton sub-columns (ISO timestamps, URLs, IP:port, `k=v`) + left-context-keyed numeric isolation (`Xorg.0.log`, `apt_history.log`).
+- **Priority 5 — Systems / Meta (`zone_maps` + `seek_table` + `H8`):** Populate reserved `ChunkDesc::zone_maps` & `seek_table` for 10× faster filtered queries on 100 MB–1 GB+ archives, then launch the **Autonomous Research-Agent Loop (`H8`, `D8`)** over the expanded transform + typed-backend primitive space.

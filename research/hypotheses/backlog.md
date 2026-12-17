@@ -134,9 +134,35 @@ Based on `exp_001` Residual Byte-Budget X-Ray (`xray_dev.json` + `runs.jsonl`):
   - `H10` (3-Tier Refined `HexBinary` / `HexBinaryDelta`) — **SHIPPED**
   - `H11` (`TFSC` v1 Columnar Binary EOF Catalog + opt-in `--integrity block` + legacy CBOR compatibility) — **SHIPPED**
   - `H12` (`TAG_FLOAT` `zmij`-Bijective Nullable `f64` + `f32`-Narrow + `Float-Corra` + Entropy Gate) — **SHIPPED**
-- **Active Next Hypotheses (Post-Adversarial Audit on v0.2 Baseline):**
-  1. **`H8` (`D8` — Autonomous Research-Agent Loop):** Launch automated pre-registered research cycles on top of the `tfs-g0.2` baseline.
-  2. **`H13` (`D2+D4` — Nullable Variable-Scale Decimal Column Encoder):** Attack short variable-precision decimals (`dev_short_var_decimals.csv`) where binary IEEE-754 `f64` cannot win.
-  3. **`H3` (Revised, `D2` — Left-Context-Keyed Numeric Bucketing / Leading-Timestamp Split):** Attack semi-structured logs still falling back to `raw` (`Xorg.0.log` `5.49x`, `apt_history.log` `4.64x`).
-  4. **`H4` (Remaining Half, `D3` — Agent Transcript / Embedded Prose & Code Peeling):** Attack natural-prose / embedded-code payloads (`vscode` `comment` prose `68.5%`, heterogeneous multi-turn agent logs).
-  5. **`H7` (`D7` — Break-Even Reversible Bucketed Row Reordering):** Unsorted high-cardinality CSVs/logs where sliding-window LZ77 saturates.
+- **Active Next Hypotheses (Post-Adversarial Audit on v0.2 Baseline — v0.3 Roadmap Approved `2026-12-17T23:10Z`):**
+
+---
+
+## v0.3 Research Roadmap (Approved `2026-12-17T23:10Z`, Post-Audit `d640104`)
+
+### New Orthogonal Direction `D9` — Stream-Typed Specialized Backend Dispatch
+- **Origin:** Post-v0.2 residual ceiling analysis + User–Director strategy session (`2026-12-17`).
+- **Core Thesis:** Rather than replacing `zstd`/`xz` with a monolithic LZ77 compressor (poor ROI), exploit `tfs`'s existing shredded typed columns + per-block `BlockDesc::codec_id` to dispatch homogeneous streams to specialized, fast 2016–2025 backends (**numeric binning+tANS** for numbers, **Order-1 rANS** for Markov ID/categorical streams, **fast `BWT+MTF/RLE+rANS`** for prose/code/messy logs, **`zstd`** for LZ77-heavy strings).
+
+### Pre-`exp_008` Prerequisite — 2016–2026 Specialized Backend & Classic Codec SOTA Addendum
+- Write `sota_study/sources/07_specialized_backends_2016_2026.md` covering `pcodec` (`pco`), `htscodecs` Order-1 rANS (Bonfield `2016–2022`), `libsais` BWT (`2021`) + `libbsc` (`BWT+QLFC`) / `Kanzi`, `Brotli` (`2016`) static dict + 2nd-order context modeling / WRT, `Sprintz` (`2018`), `White-Box Compression` (`CIDR 2020`), `TurboPFor` (`2016–2023`), `PIDS` (`VLDB 2020`), and `LogReducer`/`LogGrep` (`2021/2023`).
+
+### Priority 1 (`exp_008`) — `H14` `[Wildcard / Pivot]` (`D9`): Stream-Typed Specialized Backend (`tfs-native` Hybrid Codecs)
+- **Hypothesis:** Pairing `tfs` v0.2's shredded typed streams with three fast per-stream backends — (a) `pco`-style numeric quantile-binning + tANS on `IntDelta`/`FixedDecDelta`/`HorizDiff`/`Float64`, (b) `htscodecs`-style Order-1 rANS on `Dict` IDs / `tpl_ids` / `schema_ids` / `JSHD` `op_stream` / `FrontCode` LCPs, and (c) `S3c`-gated fast `BWT` (`libsais`/SA-IS) + `MTF/RLE` + `rANS` on prose, source code, JSON comments (`vscode` `68.5%` residual), `ieee_oui` addresses, and messy logs (`Xorg.0.log`) — will beat `tfs-g0.2 (zstd-3)` by **≥15%** across `tabular_num`, `prose_docs`, and `json_pretty` comments at **≥50 MB/s single-core pack** and **≥150 MB/s decode** (100% SHA-256 verified, zero regression via guardrail).
+- **Kill / Negative Result Criterion:** If any of the 3 backend primitives gains `<5%` over `zstd-3` or drops below `40 MB/s` pack / `120 MB/s` decode on Dev + Held-Out, prune that individual primitive and keep only Pareto-strict winners.
+
+### Priority 2 (`exp_009`) — `H15` `[Exploit / Pivot]` (`D3`): Forest-`JSHD` for Heterogeneous Nested JSONL & AI Agent Transcripts
+- **Hypothesis:** Generalizing v0.2's `JSHD` (`json_tree.rs`) into a multi-document chunk-level JSONL forest shredder (with exact EOL sidecar and recursive embedded-JSON-in-string peeling) will achieve **≥20% smaller archives than raw `zstd-3`** on heterogeneous real AI agent JSONL transcripts (`claude_session.jsonl`, `agy_transcript_full.jsonl`) at **≥100 MB/s** encode, where flat `Jsonl` currently falls back to `raw`.
+- **Kill / Negative Result Criterion:** If natural prose inside agent transcripts dominates so heavily that structural forest-shredding gains `<5%` before `BWT`/`Brotli` prose coding, document exact byte shares and pair directly with `H14`'s prose backend.
+
+### Priority 3 (`exp_010`) — `H13 + H16` `[Exploit]` (`D4+D2`): Tabular v3 (Nullable Variable-Scale Decimals + Categorical Soft-FD Corra + 2nd-Order/Linear Numeric Predictors)
+- **Hypothesis:** Adding (a) nullable variable-scale decimal encoding (`[mantissa_i64_delta][scale_0..4][null_bitmap]`, `H13`), (b) categorical soft functional-dependency Corra (`col_A -> col_B` lookup + exception lane, e.g. `city -> zip`, `site -> cluster`), and (c) 2nd-order delta / `Sprintz FIRE` / `LeCo`-lite piecewise linear predictors will yield **≥15%** on `dev_short_var_decimals.csv` and **≥5%–15%** extra savings on real multi-column simulation/business CSVs at `<10%` pack-time overhead.
+- **Kill / Negative Result Criterion:** Prune any sub-mode gaining `<3%` over v0.2 `zstd-3` (and measure interaction with `H14`'s `pco` backend).
+
+### Priority 4 (`exp_011`) — `H3 + H17` `[Pivot]` (`D2`): PIDS Composite String Splitting & Left-Context Messy-Log Sub-Token Transform
+- **Hypothesis:** Combining `PIDS` (VLDB '20) unsupervised delimiter-skeleton sub-column splitting (ISO-8601 timestamps, URLs, IP:port, `k=v` strings) with left-context-keyed numeric isolation (avoiding `exp_001`'s global length-pooling trap) will beat `tfs-g0.2 (zstd-3)` by **≥10%** on `Xorg.0.log`, `apt_history.log`, and composite-string CSVs at **≥80 MB/s**.
+- **Kill / Negative Result Criterion:** If surface-form/delimiter sidecars erase gains (`<5%` net on `Xorg.0.log` and `apt_history.log`), log exact bit breakdown and delegate messy logs to `H14`'s `BWT+rANS` backend.
+
+### Priority 5 — Systems & Meta-Discovery (`zone_maps` + `seek_table` + `H8`)
+- Populate reserved `ChunkDesc::zone_maps` (per-chunk column min/max) and `seek_table` for 10× faster filtered queries on 100 MB–1 GB+ archives, then launch **`H8` (`D8` Autonomous Research-Agent Loop)** over the expanded transform + typed-backend primitive space.
+- *(Note for v0.3 container evolution: bump `FORMAT_VERSION = 2` or allocate `FOOTER_CODEC_TFSC = 4` when introducing new v0.3 wire features while preserving read support for v1 CBOR and v1 TFSC so older readers fail with a clean version error.)*
