@@ -274,6 +274,8 @@ pub fn decode_log_template_bounded(
     let mut var_cols: Vec<Option<crate::transform::col_enc::DecodedColumn>> =
         vec![None; meta.num_var_streams];
 
+    let mut rem_bytes = max_out_bytes.min(crate::transform::col_enc::MAX_COL_DATA_BYTES);
+    let mut rem_cells = rem_bytes.saturating_add(1);
     for (role, buf) in streams {
         if *role == "tpl_ids" {
             let mut pos = 0usize;
@@ -319,9 +321,10 @@ pub fn decode_log_template_bounded(
                 .parse()
                 .map_err(|_| TfsError::InvalidFormat(format!("bad var stream role: {role}")))?;
             if sid < var_cols.len() {
-                var_cols[sid] = Some(crate::transform::col_enc::decode_column_bounded(
+                var_cols[sid] = Some(crate::transform::col_enc::decode_column_with_budget(
                     buf,
-                    max_out_bytes,
+                    &mut rem_bytes,
+                    &mut rem_cells,
                 )?);
             }
         }

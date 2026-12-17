@@ -22,6 +22,7 @@ const TFSC_ENVELOPE_HDR_LEN: usize = 14;
 const MAX_TFSC_DICTS: usize = 65_536;
 const MAX_TFSC_BLOCKS: usize = 16 * 1024 * 1024;
 const MAX_TFSC_ENTRIES: usize = 16 * 1024 * 1024;
+const MAX_TFSC_TOTAL_PATH_BYTES: usize = 256 * 1024 * 1024;
 
 #[inline]
 fn read_varint_usize(buf: &[u8], pos: &mut usize) -> Result<usize> {
@@ -1005,12 +1006,18 @@ pub fn decode_catalog_columnar(
         }
     }
     let suffixes = read_bytes_lp(meta_raw, &mut pos)?;
-    let mut paths = try_alloc_vec(ne, "tfsc paths")?;
-    let mut prev_p: Vec<u8> = Vec::new();
+    let max_path_bytes = meta_raw
+        .len()
+        .saturating_mul(64)
+        .max(16 * 1024 * 1024)
+        .min(MAX_TFSC_TOTAL_PATH_BYTES);
+    let mut paths: Vec<String> = try_alloc_vec(ne, "tfsc paths")?;
+    let mut total_path_bytes = 0usize;
     let mut soff = 0usize;
     for i in 0..ne {
         let lcp = lcps[i];
-        if lcp > prev_p.len() {
+        let prev_bytes: &[u8] = if i == 0 { &[] } else { paths[i - 1].as_bytes() };
+        if lcp > prev_bytes.len() {
             return Err(TfsError::InvalidFormat("tfsc path lcp out of bounds".into()));
         }
         let suf = if no_nl {
@@ -1025,10 +1032,20 @@ pub fn decode_catalog_columnar(
             soff = next_s;
             s
         };
-        let mut cur = Vec::with_capacity(lcp + suf.len());
-        cur.extend_from_slice(&prev_p[..lcp]);
+        let full_len = lcp
+            .checked_add(suf.len())
+            .ok_or_else(|| TfsError::InvalidFormat("tfsc path length overflow".into()))?;
+        total_path_bytes = total_path_bytes
+            .checked_add(full_len)
+            .ok_or_else(|| TfsError::InvalidFormat("tfsc total path bytes overflow".into()))?;
+        if total_path_bytes > max_path_bytes {
+            return Err(TfsError::InvalidFormat(
+                "tfsc decoded path bytes exceed safety limit".into(),
+            ));
+        }
+        let mut cur = try_alloc_vec(full_len, "tfsc path")?;
+        cur.extend_from_slice(&prev_bytes[..lcp]);
         cur.extend_from_slice(suf);
-        prev_p = cur.clone();
         paths.push(
             String::from_utf8(cur)
                 .map_err(|e| TfsError::InvalidFormat(format!("tfsc path utf8: {e}")))?,

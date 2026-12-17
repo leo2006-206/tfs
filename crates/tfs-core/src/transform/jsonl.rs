@@ -439,22 +439,26 @@ pub fn decode_jsonl_bounded(
     let mut key_cols: Vec<Option<crate::transform::col_enc::DecodedColumn>> =
         vec![None; meta.key_names.len()];
 
+    let mut rem_bytes = max_out_bytes.min(crate::transform::col_enc::MAX_COL_DATA_BYTES);
+    let mut rem_cells = rem_bytes.saturating_add(1);
     for (role, buf) in streams {
         if *role == "schema_ids" {
             schema_ids = decode_u32_stream(buf)?;
         } else if *role == "fallback" {
-            fallback = Some(crate::transform::col_enc::decode_column_bounded(
+            fallback = Some(crate::transform::col_enc::decode_column_with_budget(
                 buf,
-                max_out_bytes,
+                &mut rem_bytes,
+                &mut rem_cells,
             )?);
         } else if let Some(rest) = role.strip_prefix("key:") {
             let idx: usize = rest
                 .parse()
                 .map_err(|_| TfsError::InvalidFormat(format!("bad jsonl stream role: {role}")))?;
             if idx < key_cols.len() {
-                key_cols[idx] = Some(crate::transform::col_enc::decode_column_bounded(
+                key_cols[idx] = Some(crate::transform::col_enc::decode_column_with_budget(
                     buf,
-                    max_out_bytes,
+                    &mut rem_bytes,
+                    &mut rem_cells,
                 )?);
             }
         }

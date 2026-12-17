@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::Write;
 
 use crate::error::{Result, TfsError};
@@ -905,6 +905,7 @@ fn build_float_plan(
     }
 
     let mut accepted: HashMap<usize, FloatPlanChoice> = HashMap::new();
+    let mut tag_overhead: HashMap<usize, f64> = HashMap::new();
     for &i in &present {
         let fc = fcols[i].as_ref().unwrap();
         let choice = if let Some(&(ri, sub, c_bits)) = corra_parents.get(&i) {
@@ -927,25 +928,39 @@ fn build_float_plan(
             };
             h_bin * (fc.kinds.len() as f64) / (fc.canon_bits.len() as f64)
         };
+        tag_overhead.insert(i, tag_overhead_bits);
         if (choice.est_bits_per_canon + tag_overhead_bits) < fc.ascii_bits_per_canon * 0.97 {
             accepted.insert(i, choice);
         }
     }
 
-    for (&ti, choice) in &accepted {
-        if let Some(ri) = choice.ref_col {
-            if accepted.contains_key(&ri) {
-                plan.insert(ti, *choice);
-            } else {
-                let sc = self_choice[&ti];
-                if sc.est_bits_per_canon < fcols[ti].as_ref().unwrap().ascii_bits_per_canon * 0.97 {
-                    plan.insert(ti, sc);
+    // Fixed-point pruning: ensure every surviving Float-Corra reference target stays in `plan`
+    // (handles transitive chains C -> B -> A where A is rejected and B fails self fallback).
+    plan = accepted;
+    loop {
+        let mut changed = false;
+        let keys: Vec<usize> = plan.keys().copied().collect();
+        for ti in keys {
+            let choice = plan[&ti];
+            if let Some(ri) = choice.ref_col {
+                if !plan.contains_key(&ri) {
+                    let sc = self_choice[&ti];
+                    let fc = fcols[ti].as_ref().unwrap();
+                    let ov = tag_overhead[&ti];
+                    if (sc.est_bits_per_canon + ov) < fc.ascii_bits_per_canon * 0.97 {
+                        plan.insert(ti, sc);
+                    } else {
+                        plan.remove(&ti);
+                    }
+                    changed = true;
                 }
             }
-        } else {
-            plan.insert(ti, *choice);
+        }
+        if !changed {
+            break;
         }
     }
+    debug_assert!(plan.values().all(|c| c.ref_col.is_none_or(|r| plan.contains_key(&r))));
     plan
 }
 
@@ -2084,39 +2099,57 @@ fn decode_planes_to_words(
 }
 
 /// Core single-column decoder taking an optional pre-decoded reference column (for `HorizDiff` / `Float-Corra`).
+/// Returns `(DecodedColumn, materialized_bytes)` where `materialized_bytes` is the total logical
+/// byte length across all `n` cells (bounded by `max_data_bytes`), and `n <= max_rows`.
 fn decode_single_with_ref(
     buf: &[u8],
     ref_col: Option<&DecodedColumn>,
     max_data_bytes: usize,
-) -> Result<DecodedColumn> {
+    max_rows: usize,
+) -> Result<(DecodedColumn, usize)> {
     let data_cap = max_data_bytes.min(MAX_COL_DATA_BYTES);
+    let row_cap = max_rows.min(MAX_COL_ROWS);
     if buf.is_empty() {
         return Err(TfsError::InvalidFormat("empty column buffer".into()));
     }
     let tag = ColEncTag::from_u8(buf[0])?;
     let mut pos = 1usize;
     let n = read_varint_usize(buf, &mut pos)?;
-    if n > MAX_COL_ROWS {
+    if n > row_cap {
         return Err(TfsError::InvalidFormat(format!(
-            "column row count {n} exceeds safety limit {MAX_COL_ROWS}"
+            "column row count {n} exceeds safety limit {row_cap}"
         )));
     }
 
     match tag {
         ColEncTag::Const => {
             let len = read_varint_usize(buf, &mut pos)?;
+            if len > data_cap {
+                return Err(TfsError::InvalidFormat("const column exceeds size limit".into()));
+            }
+            let mat_bytes = n
+                .checked_mul(len)
+                .ok_or_else(|| TfsError::InvalidFormat("const column size overflow".into()))?;
+            if mat_bytes > data_cap {
+                return Err(TfsError::InvalidFormat(
+                    "const column materialized size exceeds limit".into(),
+                ));
+            }
             let (sl, _) = checked_slice(buf, pos, len, "truncated const column")?;
             let len_u32 = u32::try_from(len)
                 .map_err(|_| TfsError::InvalidFormat("const column length exceeds u32".into()))?;
             let data = sl.to_vec();
             let mut spans = try_alloc_vec(n, "const spans")?;
             spans.resize(n, (0u32, len_u32));
-            Ok(DecodedColumn {
-                data,
-                spans,
-                nums: None,
-                float_bits: None,
-            })
+            Ok((
+                DecodedColumn {
+                    data,
+                    spans,
+                    nums: None,
+                    float_bits: None,
+                },
+                mat_bytes,
+            ))
         }
 
         ColEncTag::Raw => {
@@ -2147,12 +2180,15 @@ fn decode_single_with_ref(
                     .checked_add(l_u32)
                     .ok_or_else(|| TfsError::InvalidFormat("raw column offset overflow".into()))?;
             }
-            Ok(DecodedColumn {
-                data,
-                spans,
-                nums: None,
-                float_bits: None,
-            })
+            Ok((
+                DecodedColumn {
+                    data,
+                    spans,
+                    nums: None,
+                    float_bits: None,
+                },
+                total,
+            ))
         }
 
         ColEncTag::RawDelim => {
@@ -2170,6 +2206,7 @@ fn decode_single_with_ref(
             let data = payload.to_vec();
             let mut spans = try_alloc_vec(n, "raw_delim spans")?;
             let mut start = 0usize;
+            let mut mat_bytes = 0usize;
             for hit in memchr::memchr_iter(sent, &data) {
                 if spans.len() >= n {
                     return Err(TfsError::InvalidFormat(
@@ -2178,7 +2215,9 @@ fn decode_single_with_ref(
                 }
                 let s_u32 = u32::try_from(start)
                     .map_err(|_| TfsError::InvalidFormat("raw_delim offset exceeds u32".into()))?;
-                let l_u32 = u32::try_from(hit - start)
+                let cell_len = hit - start;
+                mat_bytes = mat_bytes.saturating_add(cell_len);
+                let l_u32 = u32::try_from(cell_len)
                     .map_err(|_| TfsError::InvalidFormat("raw_delim cell exceeds u32".into()))?;
                 spans.push((s_u32, l_u32));
                 start = hit + 1;
@@ -2186,12 +2225,18 @@ fn decode_single_with_ref(
             if spans.len() != n || start != data.len() {
                 return Err(TfsError::InvalidFormat("raw_delim row count mismatch".into()));
             }
-            Ok(DecodedColumn {
-                data,
-                spans,
-                nums: None,
-                float_bits: None,
-            })
+            if mat_bytes > data_cap {
+                return Err(TfsError::InvalidFormat("raw_delim column exceeds size limit".into()));
+            }
+            Ok((
+                DecodedColumn {
+                    data,
+                    spans,
+                    nums: None,
+                    float_bits: None,
+                },
+                mat_bytes,
+            ))
         }
 
         ColEncTag::Rle => {
@@ -2220,12 +2265,24 @@ fn decode_single_with_ref(
             }
             let mut val_lens = try_alloc_vec(n_runs, "rle val_lens")?;
             let mut total = 0usize;
-            for _ in 0..n_runs {
+            let mut mat_bytes = 0usize;
+            for &rl in &run_lens {
                 let l = read_varint_usize(buf, &mut pos)?;
                 val_lens.push(l);
                 total = total
                     .checked_add(l)
                     .ok_or_else(|| TfsError::InvalidFormat("rle val total overflow".into()))?;
+                let run_bytes = rl
+                    .checked_mul(l)
+                    .ok_or_else(|| TfsError::InvalidFormat("rle materialized overflow".into()))?;
+                mat_bytes = mat_bytes
+                    .checked_add(run_bytes)
+                    .ok_or_else(|| TfsError::InvalidFormat("rle materialized overflow".into()))?;
+                if mat_bytes > data_cap {
+                    return Err(TfsError::InvalidFormat(
+                        "rle column materialized size exceeds limit".into(),
+                    ));
+                }
             }
             if total > data_cap {
                 return Err(TfsError::InvalidFormat("rle column exceeds size limit".into()));
@@ -2244,12 +2301,15 @@ fn decode_single_with_ref(
                     .checked_add(vl_u32)
                     .ok_or_else(|| TfsError::InvalidFormat("rle offset overflow".into()))?;
             }
-            Ok(DecodedColumn {
-                data,
-                spans,
-                nums: None,
-                float_bits: None,
-            })
+            Ok((
+                DecodedColumn {
+                    data,
+                    spans,
+                    nums: None,
+                    float_bits: None,
+                },
+                mat_bytes,
+            ))
         }
 
         ColEncTag::IntDelta | ColEncTag::IntRaw => {
@@ -2257,7 +2317,7 @@ fn decode_single_with_ref(
                 return Err(TfsError::InvalidFormat("truncated int column".into()));
             }
             let is_delta = tag == ColEncTag::IntDelta;
-            let mut data = Vec::with_capacity(n.min(65_536).saturating_mul(6));
+            let mut data = Vec::with_capacity(n.min(65_536).saturating_mul(6).min(data_cap));
             let mut spans = try_alloc_vec(n, "int spans")?;
             let mut nums = try_alloc_vec(n, "int nums")?;
             let mut prev = 0i64;
@@ -2279,12 +2339,16 @@ fn decode_single_with_ref(
                 let l = (data.len() - s as usize) as u32;
                 spans.push((s, l));
             }
-            Ok(DecodedColumn {
-                data,
-                spans,
-                nums: Some(nums),
-                float_bits: None,
-            })
+            let mat_bytes = data.len();
+            Ok((
+                DecodedColumn {
+                    data,
+                    spans,
+                    nums: Some(nums),
+                    float_bits: None,
+                },
+                mat_bytes,
+            ))
         }
 
         ColEncTag::FixedDecDelta => {
@@ -2300,7 +2364,7 @@ fn decode_single_with_ref(
             if n > buf.len().saturating_sub(pos) {
                 return Err(TfsError::InvalidFormat("truncated fixed decimal column".into()));
             }
-            let mut data = Vec::with_capacity(n.min(65_536).saturating_mul(8));
+            let mut data = Vec::with_capacity(n.min(65_536).saturating_mul(8).min(data_cap));
             let mut spans = try_alloc_vec(n, "fixed_dec spans")?;
             let mut nums = try_alloc_vec(n, "fixed_dec nums")?;
             let mut prev = 0i64;
@@ -2320,12 +2384,16 @@ fn decode_single_with_ref(
                 let l = (data.len() - s as usize) as u32;
                 spans.push((s, l));
             }
-            Ok(DecodedColumn {
-                data,
-                spans,
-                nums: Some(nums),
-                float_bits: None,
-            })
+            let mat_bytes = data.len();
+            Ok((
+                DecodedColumn {
+                    data,
+                    spans,
+                    nums: Some(nums),
+                    float_bits: None,
+                },
+                mat_bytes,
+            ))
         }
 
         ColEncTag::Dict => {
@@ -2364,6 +2432,7 @@ fn decode_single_with_ref(
                 .ok_or_else(|| TfsError::InvalidFormat("truncated dict id width".into()))?;
             pos += 1;
             let mut spans = try_alloc_vec(n, "dict row spans")?;
+            let mut mat_bytes = 0usize;
             match id_width {
                 1 => {
                     let (id_sl, _) = checked_slice(buf, pos, n, "truncated u8 dict ids")?;
@@ -2371,6 +2440,12 @@ fn decode_single_with_ref(
                         let sp = dict_spans.get(b as usize).copied().ok_or_else(|| {
                             TfsError::InvalidFormat("dict id out of range".into())
                         })?;
+                        mat_bytes = mat_bytes.saturating_add(sp.1 as usize);
+                        if mat_bytes > data_cap {
+                            return Err(TfsError::InvalidFormat(
+                                "dict column materialized size exceeds limit".into(),
+                            ));
+                        }
                         spans.push(sp);
                     }
                 }
@@ -2384,6 +2459,12 @@ fn decode_single_with_ref(
                         let sp = dict_spans.get(id).copied().ok_or_else(|| {
                             TfsError::InvalidFormat("dict id out of range".into())
                         })?;
+                        mat_bytes = mat_bytes.saturating_add(sp.1 as usize);
+                        if mat_bytes > data_cap {
+                            return Err(TfsError::InvalidFormat(
+                                "dict column materialized size exceeds limit".into(),
+                            ));
+                        }
                         spans.push(sp);
                     }
                 }
@@ -2391,12 +2472,15 @@ fn decode_single_with_ref(
                     return Err(TfsError::InvalidFormat(format!("invalid dict id width {w}")));
                 }
             }
-            Ok(DecodedColumn {
-                data,
-                spans,
-                nums: None,
-                float_bits: None,
-            })
+            Ok((
+                DecodedColumn {
+                    data,
+                    spans,
+                    nums: None,
+                    float_bits: None,
+                },
+                mat_bytes,
+            ))
         }
 
         ColEncTag::FrontCode => {
@@ -2459,12 +2543,16 @@ fn decode_single_with_ref(
                 prev_start = s;
                 prev_len = total_l;
             }
-            Ok(DecodedColumn {
-                data,
-                spans,
-                nums: None,
-                float_bits: None,
-            })
+            let mat_bytes = data.len();
+            Ok((
+                DecodedColumn {
+                    data,
+                    spans,
+                    nums: None,
+                    float_bits: None,
+                },
+                mat_bytes,
+            ))
         }
 
         ColEncTag::HexBinary => {
@@ -2607,12 +2695,16 @@ fn decode_single_with_ref(
                     .map_err(|_| TfsError::InvalidFormat("hex cell len exceeds u32".into()))?;
                 spans.push((s_u32, l_u32));
             }
-            Ok(DecodedColumn {
-                data,
-                spans,
-                nums: None,
-                float_bits: None,
-            })
+            let mat_bytes = data.len();
+            Ok((
+                DecodedColumn {
+                    data,
+                    spans,
+                    nums: None,
+                    float_bits: None,
+                },
+                mat_bytes,
+            ))
         }
 
         ColEncTag::HorizDiff => {
@@ -2640,7 +2732,7 @@ fn decode_single_with_ref(
                 return Err(TfsError::InvalidFormat("truncated horiz_diff residuals".into()));
             }
 
-            let mut data = Vec::with_capacity(n.min(65_536).saturating_mul(8));
+            let mut data = Vec::with_capacity(n.min(65_536).saturating_mul(8).min(data_cap));
             let mut spans = try_alloc_vec(n, "horiz_diff spans")?;
             let mut nums = try_alloc_vec(n, "horiz_diff nums")?;
             let mut prev_r = 0i64;
@@ -2668,12 +2760,16 @@ fn decode_single_with_ref(
                 let l_u32 = (data.len() - start) as u32;
                 spans.push((s_u32, l_u32));
             }
-            Ok(DecodedColumn {
-                data,
-                spans,
-                nums: Some(nums),
-                float_bits: None,
-            })
+            let mat_bytes = data.len();
+            Ok((
+                DecodedColumn {
+                    data,
+                    spans,
+                    nums: Some(nums),
+                    float_bits: None,
+                },
+                mat_bytes,
+            ))
         }
 
         ColEncTag::Float64 => {
@@ -2778,6 +2874,12 @@ fn decode_single_with_ref(
             let m = n.checked_sub(non_canon).ok_or_else(|| {
                 TfsError::InvalidFormat("float64 null+outlier counts exceed rows".into())
             })?;
+            // Every canonical float formats to at least 1 byte; check before allocating plane words.
+            if m > data_cap {
+                return Err(TfsError::InvalidFormat(
+                    "float64 canonical count exceeds size limit".into(),
+                ));
+            }
             let width = if f32_exact { 4 } else { 8 };
             let words = decode_planes_to_words(buf, &mut pos, m, width, submode == FSUB_BYTEDELTA)?;
 
@@ -2966,12 +3068,16 @@ fn decode_single_with_ref(
             if ci != m || oi != out_rows.len() {
                 return Err(TfsError::InvalidFormat("float64 canonical/outlier mismatch".into()));
             }
-            Ok(DecodedColumn {
-                data,
-                spans,
-                nums: None,
-                float_bits: Some(row_bits),
-            })
+            let mat_bytes = data.len();
+            Ok((
+                DecodedColumn {
+                    data,
+                    spans,
+                    nums: None,
+                    float_bits: Some(row_bits),
+                },
+                mat_bytes,
+            ))
         }
     }
 }
@@ -2983,102 +3089,149 @@ pub fn decode_column(buf: &[u8]) -> Result<DecodedColumn> {
 
 /// Decode a standalone self-describing column stream back to exact byte slices, capping materialized data bytes.
 pub fn decode_column_bounded(buf: &[u8], max_data_bytes: usize) -> Result<DecodedColumn> {
-    decode_single_with_ref(buf, None, max_data_bytes)
+    let cap = max_data_bytes.min(MAX_COL_DATA_BYTES);
+    decode_single_with_ref(buf, None, cap, cap.saturating_add(1)).map(|(c, _)| c)
 }
 
-/// Decode a full table of column streams, resolving acyclic `HorizDiff` & `Float-Corra` dependencies.
+/// Decode a column while decrementing shared `(rem_bytes, rem_cells)` chunk budgets.
+pub(crate) fn decode_column_with_budget(
+    buf: &[u8],
+    rem_bytes: &mut usize,
+    rem_cells: &mut usize,
+) -> Result<DecodedColumn> {
+    let (col, mat_bytes) = decode_single_with_ref(buf, None, *rem_bytes, *rem_cells)?;
+    *rem_bytes = rem_bytes.saturating_sub(mat_bytes);
+    *rem_cells = rem_cells.saturating_sub(col.len());
+    Ok(col)
+}
+
+/// Decode a full table of column streams, resolving acyclic `HorizDiff` & `Float-Corra` dependencies
+/// iteratively (zero recursion stack growth) under a shared decoded memory budget.
 pub fn decode_columns_bounded(
     col_streams: &[&[u8]],
     max_data_bytes: usize,
 ) -> Result<Vec<DecodedColumn>> {
     let n_cols = col_streams.len();
     let mut decoded: Vec<Option<DecodedColumn>> = vec![None; n_cols];
-    let mut visiting: Vec<bool> = vec![false; n_cols];
+    let mut state: Vec<u8> = vec![0u8; n_cols]; // 0 = unvisited, 1 = visiting, 2 = done
+    let mut deps: Vec<Option<usize>> = vec![None; n_cols];
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    let mut rem_bytes = max_data_bytes.min(MAX_COL_DATA_BYTES);
+    let mut rem_cells = rem_bytes.saturating_add(1);
 
-    fn resolve(
-        idx: usize,
-        col_streams: &[&[u8]],
-        decoded: &mut [Option<DecodedColumn>],
-        visiting: &mut [bool],
-        max_data_bytes: usize,
-    ) -> Result<()> {
-        if decoded[idx].is_some() {
-            return Ok(());
+    for start in 0..n_cols {
+        if state[start] == 2 {
+            continue;
         }
-        if visiting[idx] {
-            return Err(TfsError::InvalidFormat(format!(
-                "cyclic column reference detected at column {idx}"
-            )));
-        }
-        visiting[idx] = true;
-        let buf = col_streams[idx];
-        let dep = column_ref_dependency(buf)?;
-        if let Some(ref_idx) = dep {
-            if ref_idx >= col_streams.len() {
-                return Err(TfsError::InvalidFormat(format!(
-                    "column {idx} reference {ref_idx} out of bounds ({})",
-                    col_streams.len()
-                )));
+        stack.push((start, false));
+        while let Some((idx, expanded)) = stack.pop() {
+            if !expanded {
+                if state[idx] == 2 {
+                    continue;
+                }
+                if state[idx] == 1 {
+                    return Err(TfsError::InvalidFormat(format!(
+                        "cyclic column reference detected at column {idx}"
+                    )));
+                }
+                state[idx] = 1;
+                let dep = column_ref_dependency(col_streams[idx])?;
+                deps[idx] = dep;
+                stack.push((idx, true));
+                if let Some(ref_idx) = dep {
+                    if ref_idx >= n_cols {
+                        return Err(TfsError::InvalidFormat(format!(
+                            "column {idx} reference {ref_idx} out of bounds ({n_cols})"
+                        )));
+                    }
+                    if state[ref_idx] == 1 {
+                        return Err(TfsError::InvalidFormat(format!(
+                            "cyclic column reference detected at column {ref_idx}"
+                        )));
+                    }
+                    if state[ref_idx] == 0 {
+                        stack.push((ref_idx, false));
+                    }
+                }
+            } else {
+                let ref_col = deps[idx].and_then(|r| decoded[r].as_ref());
+                let (col, mat_bytes) =
+                    decode_single_with_ref(col_streams[idx], ref_col, rem_bytes, rem_cells)?;
+                rem_bytes = rem_bytes.saturating_sub(mat_bytes);
+                rem_cells = rem_cells.saturating_sub(col.len());
+                decoded[idx] = Some(col);
+                state[idx] = 2;
             }
-            resolve(ref_idx, col_streams, decoded, visiting, max_data_bytes)?;
         }
-        let col = {
-            let ref_col = dep.and_then(|r| decoded[r].as_ref());
-            decode_single_with_ref(buf, ref_col, max_data_bytes)?
-        };
-        decoded[idx] = Some(col);
-        visiting[idx] = false;
-        Ok(())
-    }
-
-    for i in 0..n_cols {
-        resolve(i, col_streams, &mut decoded, &mut visiting, max_data_bytes)?;
     }
     Ok(decoded.into_iter().map(|c| c.unwrap()).collect())
 }
 
-/// Decode a pruned subset of columns loaded by `query_tabular`, resolving any transitive `ref_col` dependencies.
+/// Decode a pruned subset of columns loaded by `query_tabular`, resolving any transitive `ref_col`
+/// dependencies iteratively (zero recursion stack growth) under a shared decoded memory budget.
 pub fn decode_column_subset_bounded(
     raw_cols: &HashMap<usize, Vec<u8>>,
     requested: &[usize],
     max_data_bytes: usize,
 ) -> Result<HashMap<usize, DecodedColumn>> {
     let mut decoded: HashMap<usize, DecodedColumn> = HashMap::with_capacity(raw_cols.len());
-    let mut visiting: HashSet<usize> = HashSet::new();
+    let mut state: HashMap<usize, u8> = HashMap::with_capacity(raw_cols.len());
+    let mut deps: HashMap<usize, Option<usize>> = HashMap::with_capacity(raw_cols.len());
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    let mut rem_bytes = max_data_bytes.min(MAX_COL_DATA_BYTES);
+    let mut rem_cells = rem_bytes.saturating_add(1);
 
-    fn resolve_sub(
-        idx: usize,
-        raw_cols: &HashMap<usize, Vec<u8>>,
-        decoded: &mut HashMap<usize, DecodedColumn>,
-        visiting: &mut HashSet<usize>,
-        max_data_bytes: usize,
-    ) -> Result<()> {
-        if decoded.contains_key(&idx) {
-            return Ok(());
+    for &start in requested {
+        if state.get(&start).copied() == Some(2) {
+            continue;
         }
-        if !visiting.insert(idx) {
-            return Err(TfsError::InvalidFormat(format!(
-                "cyclic column reference detected at column {idx}"
-            )));
+        stack.push((start, false));
+        while let Some((idx, expanded)) = stack.pop() {
+            if !expanded {
+                match state.get(&idx).copied().unwrap_or(0) {
+                    2 => continue,
+                    1 => {
+                        return Err(TfsError::InvalidFormat(format!(
+                            "cyclic column reference detected at column {idx}"
+                        )));
+                    }
+                    _ => {}
+                }
+                let buf = raw_cols.get(&idx).ok_or_else(|| {
+                    TfsError::InvalidFormat(format!(
+                        "missing column stream {idx} for dependency decode"
+                    ))
+                })?;
+                state.insert(idx, 1);
+                let dep = column_ref_dependency(buf)?;
+                deps.insert(idx, dep);
+                stack.push((idx, true));
+                if let Some(ref_idx) = dep {
+                    match state.get(&ref_idx).copied().unwrap_or(0) {
+                        1 => {
+                            return Err(TfsError::InvalidFormat(format!(
+                                "cyclic column reference detected at column {ref_idx}"
+                            )));
+                        }
+                        0 => stack.push((ref_idx, false)),
+                        _ => {}
+                    }
+                }
+            } else {
+                let buf = raw_cols.get(&idx).ok_or_else(|| {
+                    TfsError::InvalidFormat(format!(
+                        "missing column stream {idx} for dependency decode"
+                    ))
+                })?;
+                let ref_col = deps.get(&idx).and_then(|&d| d).and_then(|r| decoded.get(&r));
+                let (col, mat_bytes) =
+                    decode_single_with_ref(buf, ref_col, rem_bytes, rem_cells)?;
+                rem_bytes = rem_bytes.saturating_sub(mat_bytes);
+                rem_cells = rem_cells.saturating_sub(col.len());
+                decoded.insert(idx, col);
+                state.insert(idx, 2);
+            }
         }
-        let buf = raw_cols.get(&idx).ok_or_else(|| {
-            TfsError::InvalidFormat(format!("missing column stream {idx} for dependency decode"))
-        })?;
-        let dep = column_ref_dependency(buf)?;
-        if let Some(ref_idx) = dep {
-            resolve_sub(ref_idx, raw_cols, decoded, visiting, max_data_bytes)?;
-        }
-        let col = {
-            let ref_col = dep.and_then(|r| decoded.get(&r));
-            decode_single_with_ref(buf, ref_col, max_data_bytes)?
-        };
-        decoded.insert(idx, col);
-        visiting.remove(&idx);
-        Ok(())
-    }
-
-    for &idx in requested {
-        resolve_sub(idx, raw_cols, &mut decoded, &mut visiting, max_data_bytes)?;
     }
     Ok(decoded)
 }

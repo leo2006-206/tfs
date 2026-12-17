@@ -299,6 +299,17 @@ fn query_tabular(
                 }
             }
 
+            // Index `col:<idx>` streams once in O(C) to avoid O(C^2) linear scans on wide tables.
+            let mut col_stream_map: HashMap<usize, &crate::container::StreamRef> =
+                HashMap::with_capacity(chunk.streams.len());
+            for s in &chunk.streams {
+                if let Some(rest) = s.role.strip_prefix("col:") {
+                    if let Ok(idx) = rest.parse::<usize>() {
+                        col_stream_map.insert(idx, s);
+                    }
+                }
+            }
+
             // Read ONLY needed columns + any transitive `ref_col` dependencies (HorizDiff / Float-Corra)!
             let mut raw_cols: HashMap<usize, Vec<u8>> = HashMap::with_capacity(needed.len());
             let mut pending: Vec<usize> = needed.iter().copied().collect();
@@ -312,12 +323,10 @@ fn query_tabular(
                         meta.col_names.len()
                     )));
                 }
-                let role = format!("col:{c_idx}");
-                let sref = chunk
-                    .streams
-                    .iter()
-                    .find(|s| s.role == role)
-                    .ok_or_else(|| TfsError::InvalidFormat(format!("missing stream {role}")))?;
+                let sref = col_stream_map
+                    .get(&c_idx)
+                    .copied()
+                    .ok_or_else(|| TfsError::InvalidFormat(format!("missing stream col:{c_idx}")))?;
                 blocks_read_set.insert(sref.block_id);
                 let raw_col = arc.read_stream_bytes(sref)?;
                 if let Some(ref_idx) = column_ref_dependency(&raw_col)? {
@@ -331,7 +340,11 @@ fn query_tabular(
                 any_pruned = true;
             }
             let requested: Vec<usize> = needed.iter().copied().collect();
-            let decoded = decode_column_subset_bounded(&raw_cols, &requested, MAX_COL_DATA_BYTES)?;
+            let chunk_cap = (chunk.raw_len as usize)
+                .saturating_mul(2)
+                .saturating_add(64 * 1024)
+                .min(MAX_COL_DATA_BYTES);
+            let decoded = decode_column_subset_bounded(&raw_cols, &requested, chunk_cap)?;
 
             let ragged_set: HashSet<usize> = meta.ragged_rows.iter().map(|(r, _)| *r).collect();
             let mut normal_idx = 0usize;

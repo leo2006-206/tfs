@@ -1389,28 +1389,86 @@ fn encode_jshd_column(values: &[&[u8]], out: &mut Vec<u8>) {
     }
 }
 
-struct DecodedCol {
-    buf: Vec<u8>,
-    ranges: Vec<(u32, u32)>,
-    cursor: usize,
+enum DecodedCol {
+    Dense {
+        buf: Vec<u8>,
+        ranges: Vec<(u32, u32)>,
+        cursor: usize,
+    },
+    Const {
+        val: Vec<u8>,
+        rem: usize,
+    },
+    Rle {
+        buf: Vec<u8>,
+        runs: Vec<(u32, u32, usize)>,
+        run_idx: usize,
+        run_rem: usize,
+    },
 }
 
 impl DecodedCol {
     #[inline]
     fn next_val(&mut self) -> Result<&[u8]> {
-        let &(s, e) = self
-            .ranges
-            .get(self.cursor)
-            .ok_or_else(|| TfsError::InvalidFormat("jshd column cursor underflow".into()))?;
-        self.cursor += 1;
-        self.buf
-            .get(s as usize..e as usize)
-            .ok_or_else(|| TfsError::InvalidFormat("jshd column range out of bounds".into()))
+        match self {
+            DecodedCol::Dense {
+                buf,
+                ranges,
+                cursor,
+            } => {
+                let &(s, e) = ranges
+                    .get(*cursor)
+                    .ok_or_else(|| TfsError::InvalidFormat("jshd column cursor underflow".into()))?;
+                *cursor += 1;
+                buf.get(s as usize..e as usize)
+                    .ok_or_else(|| TfsError::InvalidFormat("jshd column range out of bounds".into()))
+            }
+            DecodedCol::Const { val, rem } => {
+                if *rem == 0 {
+                    return Err(TfsError::InvalidFormat("jshd const column cursor underflow".into()));
+                }
+                *rem -= 1;
+                Ok(val.as_slice())
+            }
+            DecodedCol::Rle {
+                buf,
+                runs,
+                run_idx,
+                run_rem,
+            } => {
+                while *run_rem == 0 {
+                    if *run_idx >= runs.len() {
+                        return Err(TfsError::InvalidFormat(
+                            "jshd rle column cursor underflow".into(),
+                        ));
+                    }
+                    let count = runs[*run_idx].2;
+                    if count > 0 {
+                        *run_rem = count;
+                        break;
+                    }
+                    *run_idx += 1;
+                }
+                let (s, e, _) = runs[*run_idx];
+                *run_rem -= 1;
+                if *run_rem == 0 {
+                    *run_idx += 1;
+                }
+                buf.get(s as usize..e as usize)
+                    .ok_or_else(|| TfsError::InvalidFormat("jshd rle range out of bounds".into()))
+            }
+        }
     }
 }
 
-fn decode_jshd_column(buf: &[u8], pos: &mut usize, max_col_bytes: usize) -> Result<DecodedCol> {
-    let cap = max_col_bytes.min(MAX_COL_DATA_BYTES);
+fn decode_jshd_column(
+    buf: &[u8],
+    pos: &mut usize,
+    rem_rows: &mut usize,
+    rem_bytes: &mut usize,
+) -> Result<DecodedCol> {
+    let cap = (*rem_bytes).min(MAX_COL_DATA_BYTES);
+    let row_cap = (*rem_rows).min(MAX_COL_ROWS);
     let &tag = buf
         .get(*pos)
         .ok_or_else(|| TfsError::InvalidFormat("truncated jshd column tag".into()))?;
@@ -1419,25 +1477,42 @@ fn decode_jshd_column(buf: &[u8], pos: &mut usize, max_col_bytes: usize) -> Resu
     let mut ranges: Vec<(u32, u32)> = Vec::new();
 
     match tag {
-        COL_EMPTY => {}
+        COL_EMPTY => {
+            return Ok(DecodedCol::Dense {
+                buf: out_buf,
+                ranges,
+                cursor: 0,
+            });
+        }
         COL_CONST => {
             let n = read_varint_usize(buf, pos)?;
-            if n > MAX_COL_ROWS {
-                return Err(TfsError::InvalidFormat("jshd const col exceeds row limit".into()));
+            if n > row_cap {
+                return Err(TfsError::InvalidFormat(
+                    "jshd const col exceeds row budget".into(),
+                ));
             }
             let val = read_bytes_lp(buf, pos)?;
             if val.len() > cap {
                 return Err(TfsError::InvalidFormat("jshd const col exceeds size limit".into()));
             }
-            let end_u32 = u32::try_from(val.len())
-                .map_err(|_| TfsError::InvalidFormat("jshd const val exceeds u32".into()))?;
-            out_buf.extend_from_slice(val);
-            ranges = try_alloc_vec(n, "jshd const ranges")?;
-            ranges.resize(n, (0u32, end_u32));
+            let mat_bytes = n
+                .checked_mul(val.len().max(1))
+                .ok_or_else(|| TfsError::InvalidFormat("jshd const col size overflow".into()))?;
+            if mat_bytes > cap {
+                return Err(TfsError::InvalidFormat(
+                    "jshd const col materialized size exceeds budget".into(),
+                ));
+            }
+            *rem_rows = rem_rows.saturating_sub(n);
+            *rem_bytes = rem_bytes.saturating_sub(mat_bytes);
+            return Ok(DecodedCol::Const {
+                val: val.to_vec(),
+                rem: n,
+            });
         }
         COL_RAW_SPLIT => {
             let n = read_varint_usize(buf, pos)?;
-            if n > MAX_COL_ROWS || n > buf.len().saturating_sub(*pos) {
+            if n > row_cap || n > buf.len().saturating_sub(*pos) {
                 return Err(TfsError::InvalidFormat("jshd raw_split count invalid".into()));
             }
             let mut lens = try_alloc_vec(n, "jshd raw_split lens")?;
@@ -1466,6 +1541,8 @@ fn decode_jshd_column(buf: &[u8], pos: &mut usize, max_col_bytes: usize) -> Resu
                 ranges.push((cur, end));
                 cur = end;
             }
+            *rem_rows = rem_rows.saturating_sub(n);
+            *rem_bytes = rem_bytes.saturating_sub(total);
         }
         COL_RAW_DELIM => {
             let &sentinel = buf
@@ -1473,19 +1550,21 @@ fn decode_jshd_column(buf: &[u8], pos: &mut usize, max_col_bytes: usize) -> Resu
                 .ok_or_else(|| TfsError::InvalidFormat("truncated jshd raw_delim sentinel".into()))?;
             *pos += 1;
             let n = read_varint_usize(buf, pos)?;
-            if n > MAX_COL_ROWS || n > buf.len().saturating_sub(*pos) {
+            if n > row_cap || n > buf.len().saturating_sub(*pos) {
                 return Err(TfsError::InvalidFormat("jshd raw_delim count invalid".into()));
             }
             ranges = try_alloc_vec(n, "jshd raw_delim ranges")?;
             let start_pos = *pos;
             let mut p = start_pos;
+            let mut mat_bytes = 0usize;
             for _ in 0..n {
                 let item_start = p - start_pos;
                 let rel = memchr::memchr(sentinel, &buf[p..])
                     .ok_or_else(|| TfsError::InvalidFormat("truncated jshd raw_delim items".into()))?;
                 p += rel;
                 let item_end = p - start_pos;
-                if item_end > cap.saturating_add(n) {
+                mat_bytes = mat_bytes.saturating_add(item_end - item_start);
+                if mat_bytes > cap {
                     return Err(TfsError::InvalidFormat("jshd raw_delim exceeds size limit".into()));
                 }
                 let s_u32 = u32::try_from(item_start)
@@ -1497,10 +1576,12 @@ fn decode_jshd_column(buf: &[u8], pos: &mut usize, max_col_bytes: usize) -> Resu
             }
             out_buf.extend_from_slice(&buf[start_pos..p]);
             *pos = p;
+            *rem_rows = rem_rows.saturating_sub(n);
+            *rem_bytes = rem_bytes.saturating_sub(mat_bytes);
         }
         COL_RLE => {
             let n_runs = read_varint_usize(buf, pos)?;
-            if n_runs > MAX_COL_ROWS || n_runs > buf.len().saturating_sub(*pos) {
+            if n_runs > row_cap || n_runs > buf.len().saturating_sub(*pos) {
                 return Err(TfsError::InvalidFormat("jshd rle run count invalid".into()));
             }
             let mut run_lens = try_alloc_vec(n_runs, "jshd rle run_lens")?;
@@ -1510,33 +1591,51 @@ fn decode_jshd_column(buf: &[u8], pos: &mut usize, max_col_bytes: usize) -> Resu
                 total_rows = total_rows
                     .checked_add(rl)
                     .ok_or_else(|| TfsError::InvalidFormat("jshd rle row overflow".into()))?;
-                if total_rows > MAX_COL_ROWS {
-                    return Err(TfsError::InvalidFormat("jshd rle rows exceed limit".into()));
+                if total_rows > row_cap {
+                    return Err(TfsError::InvalidFormat("jshd rle rows exceed budget".into()));
                 }
                 run_lens.push(rl);
             }
-            ranges = try_alloc_vec(total_rows, "jshd rle ranges")?;
+            let mut runs: Vec<(u32, u32, usize)> = try_alloc_vec(n_runs, "jshd rle runs")?;
+            let mut mat_bytes = 0usize;
             for rl in run_lens {
                 let v = read_bytes_lp(buf, pos)?;
                 check_out_cap(out_buf.len(), v.len(), cap)?;
+                let run_bytes = rl
+                    .checked_mul(v.len().max(1))
+                    .ok_or_else(|| TfsError::InvalidFormat("jshd rle size overflow".into()))?;
+                mat_bytes = mat_bytes
+                    .checked_add(run_bytes)
+                    .ok_or_else(|| TfsError::InvalidFormat("jshd rle size overflow".into()))?;
+                if mat_bytes > cap {
+                    return Err(TfsError::InvalidFormat(
+                        "jshd rle materialized size exceeds budget".into(),
+                    ));
+                }
                 let s = u32::try_from(out_buf.len())
                     .map_err(|_| TfsError::InvalidFormat("jshd rle offset exceeds u32".into()))?;
                 out_buf.extend_from_slice(v);
                 let e = u32::try_from(out_buf.len())
                     .map_err(|_| TfsError::InvalidFormat("jshd rle offset exceeds u32".into()))?;
-                for _ in 0..rl {
-                    ranges.push((s, e));
-                }
+                runs.push((s, e, rl));
             }
+            *rem_rows = rem_rows.saturating_sub(total_rows);
+            *rem_bytes = rem_bytes.saturating_sub(mat_bytes);
+            return Ok(DecodedCol::Rle {
+                buf: out_buf,
+                runs,
+                run_idx: 0,
+                run_rem: 0,
+            });
         }
         COL_INT_DELTA | COL_INT_RAW => {
             let is_delta = tag == COL_INT_DELTA;
             let n = read_varint_usize(buf, pos)?;
-            if n > MAX_COL_ROWS || n > buf.len().saturating_sub(*pos) {
+            if n > row_cap || n > buf.len().saturating_sub(*pos) {
                 return Err(TfsError::InvalidFormat("jshd int count invalid".into()));
             }
             ranges = try_alloc_vec(n, "jshd int ranges")?;
-            out_buf.reserve(n.min(65_536).saturating_mul(8));
+            out_buf.reserve(n.min(65_536).saturating_mul(8).min(cap));
             let mut prev = 0i64;
             for i in 0..n {
                 let raw = zigzag_decode(read_varint(buf, pos)?);
@@ -1555,6 +1654,8 @@ fn decode_jshd_column(buf: &[u8], pos: &mut usize, max_col_bytes: usize) -> Resu
                 let e = out_buf.len() as u32;
                 ranges.push((s, e));
             }
+            *rem_rows = rem_rows.saturating_sub(n);
+            *rem_bytes = rem_bytes.saturating_sub(out_buf.len());
         }
         COL_FIXED_DEC_DELTA | COL_FIXED_DEC_RAW => {
             let is_delta = tag == COL_FIXED_DEC_DELTA;
@@ -1568,11 +1669,11 @@ fn decode_jshd_column(buf: &[u8], pos: &mut usize, max_col_bytes: usize) -> Resu
                 )));
             }
             let n = read_varint_usize(buf, pos)?;
-            if n > MAX_COL_ROWS || n > buf.len().saturating_sub(*pos) {
+            if n > row_cap || n > buf.len().saturating_sub(*pos) {
                 return Err(TfsError::InvalidFormat("jshd fixed dec count invalid".into()));
             }
             ranges = try_alloc_vec(n, "jshd dec ranges")?;
-            out_buf.reserve(n.min(65_536).saturating_mul(10));
+            out_buf.reserve(n.min(65_536).saturating_mul(10).min(cap));
             let mut prev = 0i64;
             for i in 0..n {
                 let raw = zigzag_decode(read_varint(buf, pos)?);
@@ -1591,6 +1692,8 @@ fn decode_jshd_column(buf: &[u8], pos: &mut usize, max_col_bytes: usize) -> Resu
                 let e = out_buf.len() as u32;
                 ranges.push((s, e));
             }
+            *rem_rows = rem_rows.saturating_sub(n);
+            *rem_bytes = rem_bytes.saturating_sub(out_buf.len());
         }
         COL_DICT => {
             let &dlen_u8 = buf
@@ -1610,23 +1713,32 @@ fn decode_jshd_column(buf: &[u8], pos: &mut usize, max_col_bytes: usize) -> Resu
                 dict_ranges.push((s, e));
             }
             let n = read_varint_usize(buf, pos)?;
-            if n > MAX_COL_ROWS {
-                return Err(TfsError::InvalidFormat("jshd dict rows exceed limit".into()));
+            if n > row_cap {
+                return Err(TfsError::InvalidFormat("jshd dict rows exceed budget".into()));
             }
             let (ids, next) = checked_slice(buf, *pos, n, "truncated jshd dict ids")?;
             ranges = try_alloc_vec(n, "jshd dict row ranges")?;
+            let mut mat_bytes = 0usize;
             for &id in ids {
                 let r = dict_ranges
                     .get(id as usize)
                     .copied()
                     .ok_or_else(|| TfsError::InvalidFormat("jshd dict id out of bounds".into()))?;
+                mat_bytes = mat_bytes.saturating_add(((r.1 - r.0) as usize).max(1));
+                if mat_bytes > cap {
+                    return Err(TfsError::InvalidFormat(
+                        "jshd dict materialized size exceeds budget".into(),
+                    ));
+                }
                 ranges.push(r);
             }
             *pos = next;
+            *rem_rows = rem_rows.saturating_sub(n);
+            *rem_bytes = rem_bytes.saturating_sub(mat_bytes);
         }
         COL_FRONT_CODE => {
             let n = read_varint_usize(buf, pos)?;
-            if n > MAX_COL_ROWS || n > buf.len().saturating_sub(*pos) {
+            if n > row_cap || n > buf.len().saturating_sub(*pos) {
                 return Err(TfsError::InvalidFormat("jshd frontcode count invalid".into()));
             }
             let &submode = buf
@@ -1714,6 +1826,8 @@ fn decode_jshd_column(buf: &[u8], pos: &mut usize, max_col_bytes: usize) -> Resu
                 prev_range = (s_start, s_end);
                 ranges.push(prev_range);
             }
+            *rem_rows = rem_rows.saturating_sub(n);
+            *rem_bytes = rem_bytes.saturating_sub(out_buf.len());
         }
         COL_HEX_BINARY => {
             if *pos + 2 > buf.len() {
@@ -1731,8 +1845,8 @@ fn decode_jshd_column(buf: &[u8], pos: &mut usize, max_col_bytes: usize) -> Resu
                 return Err(TfsError::InvalidFormat("invalid jshd hex byte_len".into()));
             }
             let n = read_varint_usize(buf, pos)?;
-            if n > MAX_COL_ROWS {
-                return Err(TfsError::InvalidFormat("jshd hex row count exceeds limit".into()));
+            if n > row_cap {
+                return Err(TfsError::InvalidFormat("jshd hex row count exceeds budget".into()));
             }
             let n_out = read_varint_usize(buf, pos)?;
             if n_out > n || n_out > buf.len().saturating_sub(*pos) {
@@ -1796,6 +1910,8 @@ fn decode_jshd_column(buf: &[u8], pos: &mut usize, max_col_bytes: usize) -> Resu
                     .map_err(|_| TfsError::InvalidFormat("jshd hex offset exceeds u32".into()))?;
                 ranges.push((s, e));
             }
+            *rem_rows = rem_rows.saturating_sub(n);
+            *rem_bytes = rem_bytes.saturating_sub(out_buf.len());
         }
         other => {
             return Err(TfsError::InvalidFormat(format!(
@@ -1804,7 +1920,7 @@ fn decode_jshd_column(buf: &[u8], pos: &mut usize, max_col_bytes: usize) -> Resu
         }
     }
 
-    Ok(DecodedCol {
+    Ok(DecodedCol::Dense {
         buf: out_buf,
         ranges,
         cursor: 0,
@@ -2230,21 +2346,23 @@ pub fn decode_json_tree_bounded(buf: &[u8], max_out_bytes: usize) -> Result<Vec<
         dyn_obj_lens.push(read_varint_usize(buf, &mut pos)?);
     }
 
-    // 3. Dynamic-Key Columns
+    // 3. Dynamic-Key Columns & 4. Scalar Columns share one total row/byte budget bounded by max_out.
+    let mut rem_rows = max_out;
+    let mut rem_bytes = max_out;
     let active_key_depths = read_varint_usize(buf, &mut pos)?;
     if active_key_depths > MAX_KEY_DEPTH + 1 {
         return Err(TfsError::InvalidFormat("invalid jshd key depths".into()));
     }
     let mut dyn_keys: Vec<DecodedCol> = try_alloc_vec(active_key_depths, "jshd dyn_keys")?;
     for _ in 0..active_key_depths {
-        dyn_keys.push(decode_jshd_column(buf, &mut pos, max_out)?);
+        dyn_keys.push(decode_jshd_column(buf, &mut pos, &mut rem_rows, &mut rem_bytes)?);
     }
 
     // 4. Scalar Columns
     let total_scalar_cols = 2 + n_dcols;
     let mut scalar_cols: Vec<DecodedCol> = try_alloc_vec(total_scalar_cols, "jshd scalar_cols")?;
     for _ in 0..total_scalar_cols {
-        scalar_cols.push(decode_jshd_column(buf, &mut pos, max_out)?);
+        scalar_cols.push(decode_jshd_column(buf, &mut pos, &mut rem_rows, &mut rem_bytes)?);
     }
 
     // 5. Reconstruct exact JSON bytes in preorder

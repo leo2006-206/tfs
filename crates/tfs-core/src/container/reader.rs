@@ -569,7 +569,7 @@ impl Archive {
             .collect();
         let max_out = (chunk.raw_len as usize)
             .saturating_mul(2)
-            .max(16 * 1024 * 1024)
+            .saturating_add(64 * 1024)
             .min(MAX_BLOCK_RAW_BYTES as usize);
         crate::transform::decode_transform_bounded(
             chunk.transform,
