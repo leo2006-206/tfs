@@ -123,3 +123,20 @@ Based on `exp_001` Residual Byte-Budget X-Ray (`xray_dev.json` + `runs.jsonl`):
 - **`H11` (`TFSC` v1 Columnar Binary EOF Catalog `C1_split_z3` Layer A + `C4a`/`C4b` Layer B):** **VALIDATED (`exp_006`)** — 100% lossless full-SHA256 Layer A cut non-hash catalog metadata `-65%..-79%` and sped up decode `1.5×–3.4×` across Dev (`project_tree` `3.70x→4.32x` z3, `tree_vscode_ext` `7.71x→7.77x` beating `tar|zstd`, 1-file `saas_analytics` `-36.4%` vs CBOR) and blind Held-Out (`tree_cargo_manifests` `11.65x→12.13x` z3, `-35.5%` footer, `2.1×` faster decode); opt-in Layer B (`C4b` block-SHA256 scoped to multi-file solid blocks) reached `8.32x` on `project_tree` and `12.79x` on `tree_cargo_manifests`.
 - **New Evidence-Anchored Follow-Up Hypothesis (`H13`, `D2+D4`):** **Nullable Variable-Scale Decimal Column Encoder** (`[mantissa_i64_delta][scale_0..4_byte][null_bitmap]`) targeting short variable-precision decimals (`dev_short_var_decimals.csv`: `"12.3"`, `"23.27"`, `"0.5"`, `""`) where binary IEEE-754 `f64` provably cannot win (`EMPIRICAL-DEAD-END-10`).
 - **Top Strategic Priority Now:** **Promotion Batch v2 into `crates/tfs-core/`** integrating all **7 Held-Out-verified breakthroughs** (`RawDelim`, Cross-Scale Corra `HorizDiff`, refined `HexBinary`, `JSHD` JSON Tree Shredder, `S3c` Stratified Guardrail, `TAG_FLOAT` Zmij Nullable `f64`, and `TFSC` v1 Columnar Catalog Layer A + optional `--integrity block`), followed by launching **`H8` (`D8` Autonomous Research-Agent Loop)** against the v2 baseline!
+
+---
+
+## Post-Promotion Batch v2 Status Update (`tfs-g0.2`, Commit `ad6c9bc`, 2026-12-17)
+- **SHIPPED IN PRODUCTION (`crates/tfs-core`, `tfs-cli`, `tfs-py`, `~/.local/bin/tfs-g0.2`):**
+  - `H1` (`S3c` Dual-Path Stratified Guardrail + Solid-Block `JSHD` Coalescing) — **SHIPPED**
+  - `H2` (Cross-Scale Corra `HorizDiff` + Gated `RawDelim` + Corra-aware column-pruned `tfs query`) — **SHIPPED**
+  - `H9` (`JSHD` Unified JSON Tree Shredder `--transform json`) — **SHIPPED**
+  - `H10` (3-Tier Refined `HexBinary` / `HexBinaryDelta`) — **SHIPPED**
+  - `H11` (`TFSC` v1 Columnar Binary EOF Catalog + opt-in `--integrity block` + legacy CBOR compatibility) — **SHIPPED**
+  - `H12` (`TAG_FLOAT` `zmij`-Bijective Nullable `f64` + `f32`-Narrow + `Float-Corra` + Entropy Gate) — **SHIPPED**
+- **Active Next Hypotheses (Post-Adversarial Audit on v0.2 Baseline):**
+  1. **`H8` (`D8` — Autonomous Research-Agent Loop):** Launch automated pre-registered research cycles on top of the `tfs-g0.2` baseline.
+  2. **`H13` (`D2+D4` — Nullable Variable-Scale Decimal Column Encoder):** Attack short variable-precision decimals (`dev_short_var_decimals.csv`) where binary IEEE-754 `f64` cannot win.
+  3. **`H3` (Revised, `D2` — Left-Context-Keyed Numeric Bucketing / Leading-Timestamp Split):** Attack semi-structured logs still falling back to `raw` (`Xorg.0.log` `5.49x`, `apt_history.log` `4.64x`).
+  4. **`H4` (Remaining Half, `D3` — Agent Transcript / Embedded Prose & Code Peeling):** Attack natural-prose / embedded-code payloads (`vscode` `comment` prose `68.5%`, heterogeneous multi-turn agent logs).
+  5. **`H7` (`D7` — Break-Even Reversible Bucketed Row Reordering):** Unsorted high-cardinality CSVs/logs where sliding-window LZ77 saturates.
